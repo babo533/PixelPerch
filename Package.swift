@@ -9,6 +9,7 @@ let package = Package(
         .library(name: "SessionDiscovery", targets: ["SessionDiscovery"]),
         .library(name: "SessionCore", targets: ["SessionCore"]),
         .library(name: "AgentAdapters", targets: ["AgentAdapters"]),
+        .library(name: "FocusAdapters", targets: ["FocusAdapters"]),
         .library(name: "ArtPacks", targets: ["ArtPacks"])
     ],
     targets: [
@@ -22,6 +23,10 @@ let package = Package(
         .target(
             name: "AgentAdapters",
             dependencies: ["SessionCore", "SessionDiscovery"]
+        ),
+        .target(
+            name: "FocusAdapters",
+            dependencies: ["SessionDiscovery"]
         ),
         .target(
             name: "ArtPacks",
@@ -42,6 +47,10 @@ let package = Package(
         .testTarget(
             name: "AgentAdaptersTests",
             dependencies: ["AgentAdapters", "SessionCore", "SessionDiscovery"]
+        ),
+        .testTarget(
+            name: "FocusAdaptersTests",
+            dependencies: ["FocusAdapters", "SessionDiscovery"]
         ),
         .testTarget(
             name: "ArtPacksTests",
