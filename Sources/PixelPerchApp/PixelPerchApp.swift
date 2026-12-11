@@ -2,6 +2,7 @@
 import AgentAdapters
 import AppKit
 import ArtPacks
+import CoreGraphics
 import FocusAdapters
 import SessionCore
 import SessionDiscovery
@@ -42,11 +43,13 @@ final class FloatingPerchController {
         if visible {
             if panel == nil {
                 let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-                let width: CGFloat = 340
-                let height: CGFloat = 210
+                // Generous frame so the speech bubble, top border, drop shadows, hover hops,
+                // and full 176x17 grassy island are never clipped by window bounds.
+                let width: CGFloat = 380
+                let height: CGFloat = 280
                 let origin = NSPoint(
-                    x: screenFrame.maxX - width - 18,
-                    y: screenFrame.minY + 18
+                    x: screenFrame.maxX - width - 16,
+                    y: screenFrame.minY + 12
                 )
                 let created = QuietPerchPanel(contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)))
                 created.contentView = NSHostingView(rootView: FloatingPerchIslandView(model: model))
@@ -59,13 +62,90 @@ final class FloatingPerchController {
     }
 }
 
+/// Pre-renders Classic Crew sprites and the 176x17 grassy island once into crisp nearest-neighbor
+/// GPU textures (`CGImage`) so animations run at buttery 60/120fps with near-zero CPU usage.
+@MainActor
+private enum PixelSpriteImageCache {
+    private struct SpriteKey: Hashable {
+        let character: ClassicCrewSprites.CharacterID
+        let showAlert: Bool
+        let showSleep: Bool
+        let showSparkle: Bool
+    }
+
+    private static var spriteCache: [SpriteKey: CGImage] = [:]
+    private static var cachedIsland: CGImage?
+
+    static func spriteImage(
+        for character: ClassicCrewSprites.CharacterID,
+        showAlert: Bool,
+        showSleep: Bool,
+        showSparkle: Bool
+    ) -> CGImage? {
+        let key = SpriteKey(character: character, showAlert: showAlert, showSleep: showSleep, showSparkle: showSparkle)
+        if let existing = spriteCache[key] {
+            return existing
+        }
+        let grid = ClassicCrewSprites.sprite(
+            for: character,
+            showAlert: showAlert,
+            showSleep: showSleep,
+            showSparkle: showSparkle
+        )
+        guard let image = makeCGImage(from: grid) else { return nil }
+        spriteCache[key] = image
+        return image
+    }
+
+    static func islandImage() -> CGImage? {
+        if let existing = cachedIsland {
+            return existing
+        }
+        let image = makeCGImage(from: ClassicCrewSprites.grassyIsland())
+        cachedIsland = image
+        return image
+    }
+
+    private static func makeCGImage(from grid: ClassicCrewSprites.PixelGrid) -> CGImage? {
+        let width = grid.width
+        let height = grid.height
+        guard width > 0, height > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for pixel in grid.pixels {
+            guard pixel.x >= 0, pixel.x < width, pixel.y >= 0, pixel.y < height else { continue }
+            let offset = (pixel.y * width + pixel.x) * 4
+            bytes[offset] = pixel.color.r
+            bytes[offset + 1] = pixel.color.g
+            bytes[offset + 2] = pixel.color.b
+            bytes[offset + 3] = pixel.color.a
+        }
+        let data = Data(bytes) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+}
+
 /// Renders an exact 32x30 pixel-art Classic Crew character (Pip, Moss, Fig, or Sunny)
-/// directly from `ClassicCrewSprites` with crisp pixelated scaling and Reduce Motion support.
+/// via a GPU-cached nearest-neighbor texture with smooth continuous breathing/working/alert
+/// motion and spring hover-hop (automatically paused when Reduce Motion is enabled).
 struct PixelSpriteView: View {
     let characterId: String
     let animationState: CharacterAnimationState
     let reduceMotion: Bool
     var width: CGFloat = 48
+    var isHovered: Bool = false
 
     private var height: CGFloat {
         width * CGFloat(ClassicCrewSprites.spriteHeight) / CGFloat(ClassicCrewSprites.spriteWidth)
@@ -73,69 +153,79 @@ struct PixelSpriteView: View {
 
     var body: some View {
         let crewMember = ClassicCrewSprites.CharacterID.from(characterId: characterId)
-        let grid = ClassicCrewSprites.sprite(
+        let cgImage = PixelSpriteImageCache.spriteImage(
             for: crewMember,
             showAlert: animationState == .alert,
             showSleep: animationState == .sleeping || (crewMember == .fig && animationState == .idle),
             showSparkle: animationState == .celebrate
         )
 
-        TimelineView(.animation(minimumInterval: 0.36, paused: reduceMotion || animationState == .idle)) { timeline in
-            let frame = reduceMotion ? 0 : Int(timeline.date.timeIntervalSinceReferenceDate * 2.8) % 2
-            let hopOffset: CGFloat = (!reduceMotion && (animationState == .typing || animationState == .celebrate) && frame == 1) ? -2.0 : 0.0
-
-            Canvas { context, size in
-                let cellW = size.width / CGFloat(grid.width)
-                let cellH = size.height / CGFloat(grid.height)
-                for pixel in grid.pixels {
-                    let color = Color(
-                        red: Double(pixel.color.r) / 255.0,
-                        green: Double(pixel.color.g) / 255.0,
-                        blue: Double(pixel.color.b) / 255.0,
-                        opacity: Double(pixel.color.a) / 255.0
-                    )
-                    let rect = CGRect(
-                        x: floor(CGFloat(pixel.x) * cellW),
-                        y: floor(CGFloat(pixel.y) * cellH + hopOffset),
-                        width: ceil(cellW),
-                        height: ceil(cellH)
-                    )
-                    context.fill(Path(rect), with: .color(color))
+        Group {
+            if let cgImage {
+                if reduceMotion || animationState == .sleeping {
+                    spriteImage(cgImage)
+                } else {
+                    TimelineView(.animation) { timeline in
+                        let t = timeline.date.timeIntervalSinceReferenceDate
+                        let motion = smoothMotion(at: t, state: animationState, seed: Double(crewMember.hashValue & 0xF) * 0.45)
+                        spriteImage(cgImage)
+                            .scaleEffect(x: motion.scaleX, y: motion.scaleY, anchor: .bottom)
+                            .offset(y: motion.offsetY)
+                    }
                 }
+            } else {
+                Color.clear.frame(width: width, height: height)
             }
-            .frame(width: width, height: height)
         }
+        .scaleEffect(isHovered && !reduceMotion ? 1.06 : 1.0, anchor: .bottom)
+        .offset(y: isHovered && !reduceMotion ? -6.5 : 0)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.54), value: isHovered)
         .accessibilityHidden(true)
+    }
+
+    private func spriteImage(_ cgImage: CGImage) -> some View {
+        Image(decorative: cgImage, scale: 1.0, orientation: .up)
+            .interpolation(.none)
+            .resizable()
+            .frame(width: width, height: height)
+    }
+
+    private func smoothMotion(
+        at time: TimeInterval,
+        state: CharacterAnimationState,
+        seed: Double
+    ) -> (offsetY: CGFloat, scaleX: CGFloat, scaleY: CGFloat) {
+        let t = time + seed
+        switch state {
+        case .idle:
+            let wave = sin(t * 2.1)
+            let lift = -0.7 * (wave + 1.0) * 0.5
+            return (CGFloat(lift), CGFloat(1.0 - 0.012 * wave), CGFloat(1.0 + 0.02 * wave))
+        case .typing:
+            let wave = abs(sin(t * 5.0))
+            return (CGFloat(-3.4 * wave), CGFloat(1.0 - 0.024 * wave), CGFloat(1.0 + 0.036 * wave))
+        case .alert:
+            let bounce = pow(abs(sin(t * 4.2)), 1.5)
+            return (CGFloat(-5.2 * bounce), CGFloat(1.0 - 0.03 * bounce), CGFloat(1.0 + 0.045 * bounce))
+        case .celebrate:
+            let hop = pow(abs(sin(t * 5.6)), 1.35)
+            return (CGFloat(-6.0 * hop), CGFloat(1.0 - 0.035 * hop), CGFloat(1.0 + 0.05 * hop))
+        case .sleeping:
+            return (0, 1, 1)
+        }
     }
 }
 
-/// Renders the exact 176x17 grassy floating island platform from `ClassicCrewSprites.grassyIsland()`.
+/// Renders the exact 176x17 grassy floating island platform as a crisp GPU texture.
 struct GrassyIslandView: View {
-    private static let cachedIsland = ClassicCrewSprites.grassyIsland()
-
     var body: some View {
-        Canvas { context, size in
-            let grid = Self.cachedIsland
-            let cellW = size.width / CGFloat(grid.width)
-            let cellH = size.height / CGFloat(grid.height)
-            for pixel in grid.pixels {
-                let color = Color(
-                    red: Double(pixel.color.r) / 255.0,
-                    green: Double(pixel.color.g) / 255.0,
-                    blue: Double(pixel.color.b) / 255.0,
-                    opacity: Double(pixel.color.a) / 255.0
-                )
-                let rect = CGRect(
-                    x: floor(CGFloat(pixel.x) * cellW),
-                    y: floor(CGFloat(pixel.y) * cellH),
-                    width: ceil(cellW),
-                    height: ceil(cellH)
-                )
-                context.fill(Path(rect), with: .color(color))
-            }
+        if let cgImage = PixelSpriteImageCache.islandImage() {
+            Image(decorative: cgImage, scale: 1.0, orientation: .up)
+                .interpolation(.none)
+                .resizable()
+                .aspectRatio(CGFloat(ClassicCrewSprites.islandWidth) / CGFloat(ClassicCrewSprites.islandHeight), contentMode: .fit)
+                .accessibilityHidden(true)
         }
-        .aspectRatio(CGFloat(ClassicCrewSprites.islandWidth) / CGFloat(ClassicCrewSprites.islandHeight), contentMode: .fit)
-        .accessibilityHidden(true)
     }
 }
 
@@ -303,6 +393,17 @@ final class ShelfViewModel: ObservableObject {
     }
 }
 
+private struct SpeechBubbleTail: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
 /// Optional floating corner "Pixel Perch" view featuring Pip, Moss, Fig, and Sunny
 /// perched on the 176x17 grassy island with a crisp retro speech bubble on hover/selection.
 struct FloatingPerchIslandView: View {
@@ -323,51 +424,80 @@ struct FloatingPerchIslandView: View {
         let highlighted = displayedSessions.first(where: { $0.id == model.hoveredSessionId })
             ?? displayedSessions.first(where: \.needsAttention)
             ?? displayedSessions.first
+        let activeIndex = highlighted.flatMap { active in
+            displayedSessions.firstIndex(where: { $0.id == active.id })
+        } ?? 0
+        let tailOffsetX: CGFloat = {
+            let count = max(1, displayedSessions.count)
+            let span: CGFloat = CGFloat(count - 1) * 74.0
+            let raw = -span / 2.0 + CGFloat(activeIndex) * 74.0
+            return min(max(raw, -96), 96)
+        }()
 
         VStack(spacing: 0) {
+            Spacer(minLength: 0)
+
             if let active = highlighted {
                 let crew = ClassicCrewSprites.CharacterID.from(characterId: active.characterId)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(active.gitBranch.map { "\(active.projectName) · @\($0)" } ?? active.projectName)
-                            .font(.system(size: 13, weight: .bold))
-                            .lineLimit(1)
-                        Spacer()
-                        Text(stateBadgeText(for: active))
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(badgeColor(for: active).opacity(0.18))
-                            .foregroundStyle(badgeColor(for: active))
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                    Text(active.digestSummary)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(2)
-                    HStack {
-                        Text("\(crew.displayName) · \(active.provider.displayName)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            model.showFloatingPerch = false
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(active.gitBranch.map { "\(active.projectName) · @\($0)" } ?? active.projectName)
+                                .font(.system(size: 13, weight: .bold))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(stateBadgeText(for: active))
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(badgeColor(for: active).opacity(0.18))
+                                .foregroundStyle(badgeColor(for: active))
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
                         }
-                        .buttonStyle(.plain)
-                        .help("Hide floating perch")
+                        Text(active.digestSummary)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(2)
+                        HStack {
+                            Text("\(crew.displayName) · \(active.provider.displayName)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                model.showFloatingPerch = false
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Hide floating perch")
+                        }
                     }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .frame(width: 284, alignment: .leading)
+                    .background(paperColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 13))
+                    .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(inkBorder, lineWidth: 2.5))
+                    .shadow(color: inkBorder, radius: 0, x: 0, y: 3.5)
+
+                    ZStack(alignment: .top) {
+                        SpeechBubbleTail()
+                            .fill(inkBorder)
+                            .frame(width: 18, height: 11)
+                        SpeechBubbleTail()
+                            .fill(paperColor)
+                            .frame(width: 13, height: 8)
+                            .offset(y: -1)
+                    }
+                    .offset(x: tailOffsetX, y: -1)
+                    .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.78), value: active.id)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .frame(maxWidth: 272, alignment: .leading)
-                .background(paperColor)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(inkBorder, lineWidth: 2.5))
-                .shadow(color: inkBorder, radius: 0, x: 0, y: 3)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    model.focus(session: active)
+                }
             }
 
             HStack(alignment: .bottom, spacing: 6) {
@@ -382,7 +512,8 @@ struct FloatingPerchIslandView: View {
                                 characterId: session.characterId,
                                 animationState: session.animationState,
                                 reduceMotion: reduceMotion,
-                                width: 68
+                                width: 68,
+                                isHovered: model.hoveredSessionId == session.id
                             )
                         }
                         .buttonStyle(.plain)
@@ -394,15 +525,20 @@ struct FloatingPerchIslandView: View {
                 }
             }
             .padding(.horizontal, 12)
+            .zIndex(2)
 
             if model.showGrassPlatform {
                 GrassyIslandView()
                     .frame(width: 316)
-                    .offset(y: -1)
+                    .offset(y: -2)
+                    .zIndex(1)
             }
         }
-        .padding(8)
-        .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 5)
     }
 
     private func stateBadgeText(for session: SessionSnapshot) -> String {
