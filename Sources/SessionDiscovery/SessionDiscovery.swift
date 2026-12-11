@@ -660,20 +660,52 @@ public struct SessionDiscovery: Sendable {
     /// Classifies a macOS/Linux ancestor process name into a known terminal or IDE host application.
     public static func terminalApp(fromProcessName name: String) -> SessionCandidate.TerminalApp? {
         let lower = name.lowercased()
-        if lower == "terminal" || lower.contains("terminal.app") { return .appleTerminal }
+        if lower == "terminal" || lower.contains("terminal.app") || lower == "apple_terminal" { return .appleTerminal }
         if lower == "iterm2" || lower.contains("iterm.app") || lower == "itermserver" { return .iTerm2 }
         if lower == "antigravity" || lower.contains("antigravity.app") || lower == "antigravity helper" { return .antigravityIDE }
         if lower == "cursor" || lower.contains("cursor.app") { return .cursor }
         if lower == "windsurf" || lower.contains("windsurf.app") { return .windsurf }
         if lower == "zed" || lower.contains("zed.app") { return .zed }
-        if lower == "code" || lower.contains("visual studio code") { return .vscode }
+        if lower == "code" || lower.contains("visual studio code") || lower == "vscode" { return .vscode }
         if lower == "ghostty" { return .ghostty }
-        if lower == "warp" || lower.contains("warp.app") { return .warp }
+        if lower == "warp" || lower.contains("warp.app") || lower == "warpterminal" { return .warp }
         if lower == "kitty" { return .kitty }
         if lower == "alacritty" { return .alacritty }
         if lower.hasPrefix("wezterm") { return .wezterm }
         if lower == "tmux" || lower.hasPrefix("tmux:") { return .tmux }
         if lower == "screen" { return .screen }
+        return nil
+    }
+
+    /// Classifies allowlisted terminal/IDE host environment variables (e.g. `TMUX`, `TERM_PROGRAM`,
+    /// `__CFBundleIdentifier`) without ever retaining arbitrary user environment values.
+    public static func terminalApp(fromEnvironment env: [String: String]) -> SessionCandidate.TerminalApp? {
+        if let tmux = env["TMUX"], !tmux.isEmpty { return .tmux }
+        if let kitty = env["KITTY_WINDOW_ID"], !kitty.isEmpty { return .kitty }
+        if let wez = env["WEZTERM_PANE"], !wez.isEmpty { return .wezterm }
+
+        // Check bundle identifier before TERM_PROGRAM because Electron IDEs (Antigravity, Cursor, Windsurf)
+        // often inherit TERM_PROGRAM=vscode while exposing their own __CFBundleIdentifier.
+        if let bundle = env["__CFBundleIdentifier"]?.lowercased(), !bundle.isEmpty {
+            if bundle == "com.apple.terminal" { return .appleTerminal }
+            if bundle == "com.googlecode.iterm2" { return .iTerm2 }
+            if bundle.contains("antigravity") { return .antigravityIDE }
+            if bundle.contains("cursor") || bundle == "com.todesktop.230313mzl4w4u92" { return .cursor }
+            if bundle.contains("windsurf") { return .windsurf }
+            if bundle.contains("vscode") { return .vscode }
+            if bundle.contains("warp") { return .warp }
+            if bundle.contains("ghostty") { return .ghostty }
+            if bundle.contains("wezterm") { return .wezterm }
+            if bundle.contains("kitty") { return .kitty }
+            if bundle.contains("alacritty") { return .alacritty }
+            if bundle.contains("zed") { return .zed }
+        }
+
+        if let termProgram = env["TERM_PROGRAM"], !termProgram.isEmpty {
+            if let mapped = terminalApp(fromProcessName: termProgram) {
+                return mapped
+            }
+        }
         return nil
     }
 }

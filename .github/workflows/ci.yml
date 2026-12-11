@@ -22,7 +22,7 @@ jobs:
           .build/debug/perch --version
           .build/debug/perch demo
           .build/debug/perch privacy --json
-          python3 -c 'import os, subprocess; r, w = os.pipe(); p = subprocess.Popen([".build/debug/perch", "hook", "--help"], stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE); os.close(r); assert p.wait(timeout=2) == 0; os.close(w)'
+          bash -c 'exec 3< <(sleep 5); timeout 2 .build/debug/perch hook --help <&3 >/dev/null'
           .build/debug/perch-discover --json
 
   test-macos:

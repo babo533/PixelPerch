@@ -205,6 +205,18 @@ import Testing
     #expect(wt.isWorktree == true)
 }
 
+@Test func classifiesTerminalHostsFromAllowlistedEnvironment() {
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "Apple_Terminal"]) == .appleTerminal)
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "iTerm.app"]) == .iTerm2)
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["__CFBundleIdentifier": "com.apple.Terminal"]) == .appleTerminal)
+    // TMUX takes precedence over outer TERM_PROGRAM so tmux focus chains to outer terminal
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TMUX": "/tmp/tmux-501/default,123,0", "TERM_PROGRAM": "Apple_Terminal"]) == .tmux)
+    // Electron IDEs setting TERM_PROGRAM=vscode resolve via __CFBundleIdentifier
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "vscode", "__CFBundleIdentifier": "com.google.antigravity"]) == .antigravityIDE)
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "vscode", "__CFBundleIdentifier": "com.todesktop.230313mzl4w4u92"]) == .cursor)
+    #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "vscode"]) == .vscode)
+}
+
 private func process(
     _ pid: Int32,
     start: UInt64 = 100,
