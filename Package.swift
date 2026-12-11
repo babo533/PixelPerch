@@ -5,12 +5,15 @@ let package = Package(
     name: "PixelPerch",
     platforms: [.macOS(.v14)],
     products: [
+        .executable(name: "perch", targets: ["Perch"]),
         .executable(name: "perch-discover", targets: ["PerchDiscover"]),
+        .executable(name: "PixelPerchApp", targets: ["PixelPerchApp"]),
         .library(name: "SessionDiscovery", targets: ["SessionDiscovery"]),
         .library(name: "SessionCore", targets: ["SessionCore"]),
         .library(name: "AgentAdapters", targets: ["AgentAdapters"]),
         .library(name: "FocusAdapters", targets: ["FocusAdapters"]),
-        .library(name: "ArtPacks", targets: ["ArtPacks"])
+        .library(name: "ArtPacks", targets: ["ArtPacks"]),
+        .library(name: "PerchCLI", targets: ["PerchCLI"])
     ],
     targets: [
         .target(
@@ -32,9 +35,33 @@ let package = Package(
             name: "ArtPacks",
             dependencies: ["SessionCore"]
         ),
+        .target(
+            name: "PerchCLI",
+            dependencies: [
+                "SessionDiscovery",
+                "SessionCore",
+                "AgentAdapters",
+                "FocusAdapters",
+                "ArtPacks"
+            ]
+        ),
+        .executableTarget(
+            name: "Perch",
+            dependencies: ["PerchCLI"]
+        ),
         .executableTarget(
             name: "PerchDiscover",
-            dependencies: ["SessionDiscovery"]
+            dependencies: ["PerchCLI", "SessionDiscovery"]
+        ),
+        .executableTarget(
+            name: "PixelPerchApp",
+            dependencies: [
+                "SessionDiscovery",
+                "SessionCore",
+                "AgentAdapters",
+                "FocusAdapters",
+                "ArtPacks"
+            ]
         ),
         .testTarget(
             name: "SessionDiscoveryTests",
@@ -55,6 +82,17 @@ let package = Package(
         .testTarget(
             name: "ArtPacksTests",
             dependencies: ["ArtPacks", "SessionCore"]
+        ),
+        .testTarget(
+            name: "PerchCLITests",
+            dependencies: [
+                "PerchCLI",
+                "SessionDiscovery",
+                "SessionCore",
+                "AgentAdapters",
+                "FocusAdapters",
+                "ArtPacks"
+            ]
         )
     ]
 )
