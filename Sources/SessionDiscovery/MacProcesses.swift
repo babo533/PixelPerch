@@ -49,9 +49,14 @@ enum MacProcesses {
             as: UTF8.self
         )
 
-        let arguments = processArguments(pid: pid)
+        let (arguments, envTerminalHint) = processArgumentsAndTerminalHint(pid: pid)
         let cwd = workingDirectory(pid: pid)
-        let terminalApp = resolveTerminalApp(startingFromParent: pid_t(info.pbi_ppid), user: user)
+        let terminalApp: SessionCandidate.TerminalApp?
+        if envTerminalHint == .tmux {
+            terminalApp = .tmux
+        } else {
+            terminalApp = resolveTerminalApp(startingFromParent: pid_t(info.pbi_ppid), user: user) ?? envTerminalHint
+        }
 
         // Re-verify process identity after inspecting path/argv/cwd to defend against PID reuse.
         guard let current = processInfo(pid: pid),
@@ -84,6 +89,26 @@ enum MacProcesses {
         return bytesRead == size ? info : nil
     }
 
+    /// Reads parent PID and short process name via `KERN_PROC_PID`, which remains readable even for
+    /// root-owned intermediary processes like `/usr/bin/login` spawned by Apple Terminal and iTerm2.
+    private static func kinfoParentAndName(pid: pid_t) -> (ppid: pid_t, name: String)? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var kinfo = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        guard sysctl(&mib, UInt32(mib.count), &kinfo, &size, nil, 0) == 0,
+              size >= MemoryLayout<kinfo_proc>.size
+        else {
+            return nil
+        }
+        let ppid = kinfo.kp_eproc.e_ppid
+        let name = withUnsafePointer(to: &kinfo.kp_proc.p_comm) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { cstr in
+                String(cString: cstr)
+            }
+        }
+        return (ppid: ppid, name: name)
+    }
+
     private static func workingDirectory(pid: pid_t) -> String? {
         var vnodeInfo = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
@@ -97,13 +122,13 @@ enum MacProcesses {
         }
     }
 
-    /// Reads bounded argv strings via KERN_PROCARGS2 so Node/Bun wrappers and non-interactive
-    /// flags (`-p`, `exec`, `--version`) can be classified without storing prompt payloads.
-    private static func processArguments(pid: pid_t) -> [String] {
+    /// Reads bounded argv strings and allowlisted terminal-host environment markers via KERN_PROCARGS2
+    /// without ever storing prompt payloads or arbitrary environment secrets.
+    private static func processArgumentsAndTerminalHint(pid: pid_t) -> ([String], SessionCandidate.TerminalApp?) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return []
+            return ([], nil)
         }
 
         // Allow large developer environments (Nix, Direnv, cloud credentials) while staying bounded.
@@ -126,12 +151,12 @@ enum MacProcesses {
             }
             break
         }
-        guard succeeded else { return [] }
+        guard succeeded else { return ([], nil) }
 
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)
         }
-        guard argc > 0 else { return [] }
+        guard argc > 0 else { return ([], nil) }
 
         var offset = MemoryLayout<Int32>.size
         // Skip exec_path (NUL-terminated)
@@ -140,27 +165,53 @@ enum MacProcesses {
         while offset < actualSize && buffer[offset] == 0 { offset += 1 }
 
         var args: [String] = []
-        let maxArgs = min(Int(argc), 32)
-        args.reserveCapacity(maxArgs)
+        let totalArgCount = Int(argc)
+        args.reserveCapacity(min(totalArgCount, 32))
 
-        while offset < actualSize && args.count < maxArgs {
+        // Walk all argc strings so offset lands cleanly at the start of the envp block.
+        var parsedArgs = 0
+        while offset < actualSize && parsedArgs < totalArgCount {
             let start = offset
             while offset < actualSize && buffer[offset] != 0 { offset += 1 }
-            let arg = String(decoding: buffer[start..<offset], as: UTF8.self)
-            args.append(arg)
+            if parsedArgs < 32 {
+                args.append(String(decoding: buffer[start..<offset], as: UTF8.self))
+            }
+            parsedArgs += 1
             offset += 1
         }
-        return args
+
+        // Inspect ONLY allowlisted terminal/IDE host env markers in envp; discard all other env vars.
+        let allowedEnvKeys: Set<String> = [
+            "TMUX", "KITTY_WINDOW_ID", "WEZTERM_PANE", "TERM_PROGRAM", "__CFBundleIdentifier"
+        ]
+        var hostEnv: [String: String] = [:]
+        while offset < actualSize {
+            while offset < actualSize && buffer[offset] == 0 { offset += 1 }
+            if offset >= actualSize { break }
+            let start = offset
+            while offset < actualSize && buffer[offset] != 0 { offset += 1 }
+            let entry = String(decoding: buffer[start..<offset], as: UTF8.self)
+            if let eq = entry.firstIndex(of: "=") {
+                let key = String(entry[..<eq])
+                if allowedEnvKeys.contains(key) {
+                    hostEnv[key] = String(entry[entry.index(after: eq)...])
+                }
+            }
+            offset += 1
+        }
+
+        let envHint = SessionDiscovery.terminalApp(fromEnvironment: hostEnv)
+        return (args, envHint)
     }
 
     private static func resolveTerminalApp(startingFromParent startPid: pid_t, user: uid_t) -> SessionCandidate.TerminalApp? {
         var currentPid = startPid
         var visited = Set<pid_t>()
 
-        for _ in 0..<8 {
+        for _ in 0..<10 {
             guard currentPid > 1, visited.insert(currentPid).inserted else { break }
-            guard let info = processInfo(pid: currentPid) else { break }
 
+            // Try proc_pidpath first (works for user-owned ancestors like Terminal.app, iTerm2, IDEs).
             var pathBuffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
             let len = pathBuffer.withUnsafeMutableBytes { buf in
                 proc_pidpath(currentPid, buf.baseAddress, UInt32(buf.count))
@@ -176,8 +227,22 @@ enum MacProcesses {
                 }
             }
 
-            if info.pbi_ppid <= 1 { break }
-            currentPid = pid_t(info.pbi_ppid)
+            // Walk to parent PID using proc_bsdinfo when permitted, or KERN_PROC_PID fallback so
+            // root-owned `/usr/bin/login` never prematurely stops ancestor traversal.
+            let nextParent: pid_t
+            if let info = processInfo(pid: currentPid) {
+                nextParent = pid_t(info.pbi_ppid)
+            } else if let kinfo = kinfoParentAndName(pid: currentPid) {
+                if let app = SessionDiscovery.terminalApp(fromProcessName: kinfo.name) {
+                    return app
+                }
+                nextParent = kinfo.ppid
+            } else {
+                break
+            }
+
+            if nextParent <= 1 { break }
+            currentPid = nextParent
         }
         return nil
     }
