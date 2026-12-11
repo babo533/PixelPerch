@@ -1,0 +1,235 @@
+import Foundation
+import SessionDiscovery
+
+/// Builds a concise, privacy-safe cross-agent handoff brief (zero prompts or transcripts)
+/// so a developer can move work or request a second-opinion review across Claude Code, Codex CLI,
+/// and Antigravity IDE without losing repo context.
+public struct SessionHandoffBrief: Codable, Equatable, Sendable {
+    public let sourceSessionId: String
+    public let sourceCharacter: String
+    public let sourceProvider: SessionCandidate.Agent
+    public let targetProvider: SessionCandidate.Agent
+    public let projectName: String
+    public let workingDirectory: String?
+    public let gitBranch: String?
+    public let isGitWorktree: Bool
+    public let state: SessionState
+    public let digestSummary: String
+    public let hasUnverifiedEdits: Bool
+    public let loopAlert: LoopAlert?
+    public let collisionWarning: CollisionWarning?
+    public let recentMilestones: [String]
+    public let gitStatusShort: [String]
+    public let gitDiffStat: [String]
+    public let suggestedLaunchCommand: String
+    public let worktreeIsolationCommand: String?
+    public let markdownBrief: String
+
+    public init(
+        sourceSessionId: String,
+        sourceCharacter: String,
+        sourceProvider: SessionCandidate.Agent,
+        targetProvider: SessionCandidate.Agent,
+        projectName: String,
+        workingDirectory: String?,
+        gitBranch: String?,
+        isGitWorktree: Bool,
+        state: SessionState,
+        digestSummary: String,
+        hasUnverifiedEdits: Bool,
+        loopAlert: LoopAlert?,
+        collisionWarning: CollisionWarning?,
+        recentMilestones: [String],
+        gitStatusShort: [String],
+        gitDiffStat: [String],
+        suggestedLaunchCommand: String,
+        worktreeIsolationCommand: String?,
+        markdownBrief: String
+    ) {
+        self.sourceSessionId = sourceSessionId
+        self.sourceCharacter = sourceCharacter
+        self.sourceProvider = sourceProvider
+        self.targetProvider = targetProvider
+        self.projectName = projectName
+        self.workingDirectory = workingDirectory
+        self.gitBranch = gitBranch
+        self.isGitWorktree = isGitWorktree
+        self.state = state
+        self.digestSummary = digestSummary
+        self.hasUnverifiedEdits = hasUnverifiedEdits
+        self.loopAlert = loopAlert
+        self.collisionWarning = collisionWarning
+        self.recentMilestones = recentMilestones
+        self.gitStatusShort = gitStatusShort
+        self.gitDiffStat = gitDiffStat
+        self.suggestedLaunchCommand = suggestedLaunchCommand
+        self.worktreeIsolationCommand = worktreeIsolationCommand
+        self.markdownBrief = markdownBrief
+    }
+}
+
+public protocol GitDiffInspecting: Sendable {
+    func inspect(directory: String) -> (statusShort: [String], diffStat: [String])
+}
+
+public struct SystemGitInspector: GitDiffInspecting {
+    public init() {}
+
+    public func inspect(directory: String) -> (statusShort: [String], diffStat: [String]) {
+        guard GitContext.resolve(workingDirectory: directory) != nil else {
+            return ([], [])
+        }
+        let status = runGit(in: directory, args: ["status", "--short"])
+        let diff = runGit(in: directory, args: ["diff", "--stat"])
+        return (status, diff)
+    }
+
+    private func runGit(in directory: String, args: [String]) -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["git", "-C", directory] + args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return [] }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(decoding: data, as: UTF8.self)
+            return text
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .prefix(20)
+                .map(String.init)
+        } catch {
+            return []
+        }
+    }
+}
+
+public struct HandoffBuilder: Sendable {
+    private let gitInspector: any GitDiffInspecting
+
+    public init(gitInspector: any GitDiffInspecting = SystemGitInspector()) {
+        self.gitInspector = gitInspector
+    }
+
+    public func build(
+        from session: SessionSnapshot,
+        targetProvider: SessionCandidate.Agent? = nil
+    ) -> SessionHandoffBrief {
+        let target = targetProvider ?? Self.defaultAlternateProvider(from: session.provider)
+        let gitContext = GitContext.resolve(workingDirectory: session.workingDirectory)
+        let branch = session.gitBranch ?? gitContext?.branch
+        let isWorktree = gitContext?.isWorktree ?? false
+
+        let gitLines: (statusShort: [String], diffStat: [String])
+        if let cwd = session.workingDirectory, !cwd.isEmpty {
+            gitLines = gitInspector.inspect(directory: cwd)
+        } else {
+            gitLines = ([], [])
+        }
+
+        let charName = Self.displayCharacterName(session.characterId)
+        let milestones = session.milestones.suffix(6).map(\.summary)
+
+        let launchCommand: String
+        let cwdDisplay = session.workingDirectory ?? "."
+        let quotedCwd = cwdDisplay.contains(" ") ? "\"\(cwdDisplay)\"" : cwdDisplay
+        switch target {
+        case .claudeCode:
+            launchCommand = "cd \(quotedCwd) && claude"
+        case .codex:
+            launchCommand = "cd \(quotedCwd) && codex"
+        case .antigravity:
+            launchCommand = "cd \(quotedCwd) && agy"
+        }
+
+        let worktreeCmd: String?
+        if let collision = session.collisionWarning {
+            worktreeCmd = collision.recommendation
+        } else if gitContext != nil {
+            let safeBranch = (branch ?? "handoff").replacingOccurrences(of: "/", with: "-")
+            worktreeCmd = "git worktree add ../\(session.projectName)-\(safeBranch)-review -b \(safeBranch)-review"
+        } else {
+            worktreeCmd = nil
+        }
+
+        var md: [String] = []
+        let branchSuffix = branch.map { " (@\($0)\(isWorktree ? ", worktree" : ""))" } ?? ""
+        md.append("## Handoff: \(session.projectName)\(branchSuffix)")
+        md.append("- **From:** \(session.provider.displayName) (\(charName)) -> **To:** \(target.displayName)")
+        if let cwd = session.workingDirectory {
+            md.append("- **Directory:** `\(cwd)`")
+        }
+        md.append("- **Current Status:** \(session.digestSummary)")
+        if session.hasUnverifiedEdits {
+            md.append("- **Verification:** Unverified edits exist since the last passing test/build check — run verification first.")
+        }
+        if let loop = session.loopAlert {
+            md.append("- **Warning:** Agent hit \(loop.summary). Inspect failing assertion before retrying blindly.")
+        }
+        if let collision = session.collisionWarning {
+            md.append("- **Collision Guard:** Shares checkout with \(collision.conflictingCharacters.joined(separator: ", ")). Isolate in a worktree: `\(collision.recommendation)`")
+        }
+        if !milestones.isEmpty {
+            md.append("- **Recent Milestones:**")
+            for m in milestones {
+                md.append("  - \(m)")
+            }
+        }
+        if !gitLines.statusShort.isEmpty {
+            md.append("- **Working Tree (`git status --short`):**")
+            md.append("```text")
+            md.append(contentsOf: gitLines.statusShort)
+            md.append("```")
+        }
+        if !gitLines.diffStat.isEmpty {
+            md.append("- **Diff Summary (`git diff --stat`):**")
+            md.append("```text")
+            md.append(contentsOf: gitLines.diffStat)
+            md.append("```")
+        }
+        md.append("- **Launch Command:** `\(launchCommand)`")
+
+        return SessionHandoffBrief(
+            sourceSessionId: session.id,
+            sourceCharacter: charName,
+            sourceProvider: session.provider,
+            targetProvider: target,
+            projectName: session.projectName,
+            workingDirectory: session.workingDirectory,
+            gitBranch: branch,
+            isGitWorktree: isWorktree,
+            state: session.state,
+            digestSummary: session.digestSummary,
+            hasUnverifiedEdits: session.hasUnverifiedEdits,
+            loopAlert: session.loopAlert,
+            collisionWarning: session.collisionWarning,
+            recentMilestones: milestones,
+            gitStatusShort: gitLines.statusShort,
+            gitDiffStat: gitLines.diffStat,
+            suggestedLaunchCommand: launchCommand,
+            worktreeIsolationCommand: worktreeCmd,
+            markdownBrief: md.joined(separator: "\n") + "\n"
+        )
+    }
+
+    private static func defaultAlternateProvider(from source: SessionCandidate.Agent) -> SessionCandidate.Agent {
+        switch source {
+        case .claudeCode: return .codex
+        case .codex: return .claudeCode
+        case .antigravity: return .claudeCode
+        }
+    }
+
+    private static func displayCharacterName(_ id: String) -> String {
+        switch id.lowercased() {
+        case "pip": return "Pip"
+        case "moss": return "Moss"
+        case "fig": return "Fig"
+        case "sunny": return "Sunny"
+        default: return id
+        }
+    }
+}
