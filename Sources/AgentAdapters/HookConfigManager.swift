@@ -1,0 +1,1205 @@
+import Foundation
+import SessionDiscovery
+#if canImport(Darwin)
+import Darwin
+#elseif os(Linux)
+import Glibc
+#endif
+
+public enum HookConfigError: Error, LocalizedError, Sendable, Equatable {
+    case malformedConfig(path: String, reason: String)
+    case conflictingSetting(path: String, key: String, guidance: String)
+    case concurrentModification(path: String)
+    case verificationFailed(path: String, reason: String)
+    case ioFailed(path: String, reason: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .malformedConfig(path, reason):
+            return "Left \(path) untouched because it could not be safely parsed (\(reason)). Fix the file syntax and retry."
+        case let .conflictingSetting(path, key, guidance):
+            return "Left \(path) untouched because an existing '\(key)' setting is already configured. \(guidance)"
+        case let .concurrentModification(path):
+            return "Left \(path) untouched because another process modified it while Pixel Perch was preparing an update. Retry the command."
+        case let .verificationFailed(path, reason):
+            return "Post-write verification failed for \(path): \(reason)."
+        case let .ioFailed(path, reason):
+            return "Could not update \(path): \(reason)."
+        }
+    }
+}
+
+public enum HookConnectionStatus: String, Codable, Equatable, Sendable {
+    case connected
+    case partiallyConnected = "partially-connected"
+    case notConnected = "not-connected"
+    case malformedConfig = "malformed-config"
+}
+
+public struct AgentConnectionReport: Codable, Equatable, Sendable {
+    public let agent: SessionCandidate.Agent
+    public let configPath: String
+    public let detectedOnSystem: Bool
+    public let status: HookConnectionStatus
+    public let installedHookCount: Int
+    public let expectedHookCount: Int
+    public let approvalGuidance: String
+    public let detail: String
+    public let verifyBeforeStopEnabled: Bool
+
+    public init(
+        agent: SessionCandidate.Agent,
+        configPath: String,
+        detectedOnSystem: Bool = true,
+        status: HookConnectionStatus,
+        installedHookCount: Int,
+        expectedHookCount: Int,
+        approvalGuidance: String,
+        detail: String,
+        verifyBeforeStopEnabled: Bool = false
+    ) {
+        self.agent = agent
+        self.configPath = configPath
+        self.detectedOnSystem = detectedOnSystem
+        self.status = status
+        self.installedHookCount = installedHookCount
+        self.expectedHookCount = expectedHookCount
+        self.approvalGuidance = approvalGuidance
+        self.detail = detail
+        self.verifyBeforeStopEnabled = verifyBeforeStopEnabled
+    }
+}
+
+/// Manages user-scope hook installation, verification, and surgical disconnect for Claude Code, Codex CLI,
+/// and Antigravity IDE/CLI. Respects `$HOME`, resolves absolute binary paths, preserves unrelated hooks,
+/// user preferences, comments, and POSIX file permissions, prevents duplicate TOML keys, checks for
+/// concurrent edits, writes atomically via POSIX `rename()`, and refuses to touch malformed configs.
+public struct HookConfigManager: Sendable {
+    public static let managedMarker = "pixel-perch-hook"
+    public static let claudeHookEvents = [
+        "SessionStart",
+        "PreToolUse",
+        "PostToolUse",
+        "Notification",
+        "PermissionRequest",
+        "Stop",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "SessionEnd"
+    ]
+    public static let codexBeginMarker = "# BEGIN PIXEL PERCH HOOKS (managed by pixel-perch)"
+    public static let codexEndMarker = "# END PIXEL PERCH HOOKS"
+
+    public let homeDirectory: URL
+    public let environment: [String: String]
+    public let helperExecutablePath: String
+
+    public init(
+        homeDirectory: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        helperExecutablePath: String? = nil
+    ) {
+        self.environment = environment
+        if let homeDirectory {
+            self.homeDirectory = homeDirectory
+        } else if let envHome = environment["HOME"], !envHome.isEmpty {
+            self.homeDirectory = URL(fileURLWithPath: envHome, isDirectory: true)
+        } else {
+            self.homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+        }
+        self.helperExecutablePath = helperExecutablePath ?? Self.resolveHelperExecutablePath(environment: environment)
+    }
+
+    /// Resolves an absolute path to the `perch` binary so hooks still work inside minimal non-login subshells.
+    public static func resolveHelperExecutablePath(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let fm = FileManager.default
+        if let arg0 = arguments.first, !arg0.isEmpty {
+            let basename = URL(fileURLWithPath: arg0).lastPathComponent
+            if basename == "perch" {
+                let candidate = arg0.hasPrefix("/")
+                    ? URL(fileURLWithPath: arg0).standardizedFileURL.path
+                    : URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(arg0).standardizedFileURL.path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("perch").path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        let homePath = (environment["HOME"]?.isEmpty == false)
+            ? environment["HOME"]!
+            : fm.homeDirectoryForCurrentUser.path
+        let commonPaths = [
+            URL(fileURLWithPath: homePath).appendingPathComponent(".local/bin/perch").path,
+            "/opt/homebrew/bin/perch",
+            "/usr/local/bin/perch"
+        ]
+        for candidate in commonPaths where fm.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return "perch"
+    }
+
+    /// Detects whether an agent appears installed on this machine (via existing config dir, known install paths, or `$PATH`).
+    public func isAgentDetected(_ agent: SessionCandidate.Agent) -> Bool {
+        let fm = FileManager.default
+        let configDir = configPath(for: agent).deletingLastPathComponent()
+        if fm.fileExists(atPath: configDir.path) {
+            return true
+        }
+
+        let binaryNames: [String]
+        let extraPaths: [String]
+        switch agent {
+        case .claudeCode:
+            binaryNames = ["claude"]
+            extraPaths = [
+                homeDirectory.appendingPathComponent(".local/bin/claude").path,
+                homeDirectory.appendingPathComponent(".local/share/claude/versions").path,
+                "/opt/homebrew/bin/claude",
+                "/usr/local/bin/claude"
+            ]
+        case .codex:
+            binaryNames = ["codex"]
+            extraPaths = [
+                homeDirectory.appendingPathComponent(".cargo/bin/codex").path,
+                homeDirectory.appendingPathComponent(".local/bin/codex").path,
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex"
+            ]
+        case .antigravity:
+            binaryNames = ["agy", "antigravity"]
+            extraPaths = [
+                "/Applications/Antigravity.app",
+                "/opt/antigravity/bin/agy",
+                homeDirectory.appendingPathComponent(".gemini").path,
+                homeDirectory.appendingPathComponent(".local/bin/agy").path
+            ]
+        }
+
+        if extraPaths.contains(where: { fm.fileExists(atPath: $0) }) {
+            return true
+        }
+
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                for bin in binaryNames {
+                    let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent(bin).path
+                    if fm.isExecutableFile(atPath: candidate) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    public func detectedAgents() -> [SessionCandidate.Agent] {
+        SessionCandidate.Agent.allCases.filter { isAgentDetected($0) }
+    }
+
+    public func configPath(for agent: SessionCandidate.Agent) -> URL {
+        switch agent {
+        case .claudeCode:
+            if let override = environment["CLAUDE_CONFIG_DIR"], !override.isEmpty {
+                return URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent("settings.json")
+            }
+            return homeDirectory
+                .appendingPathComponent(".claude", isDirectory: true)
+                .appendingPathComponent("settings.json")
+
+        case .codex:
+            if let override = environment["CODEX_HOME"], !override.isEmpty {
+                return URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent("config.toml")
+            }
+            return homeDirectory
+                .appendingPathComponent(".codex", isDirectory: true)
+                .appendingPathComponent("config.toml")
+
+        case .antigravity:
+            if let override = environment["ANTIGRAVITY_CONFIG_DIR"], !override.isEmpty {
+                return URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent("hooks.json")
+            }
+            return homeDirectory
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("config", isDirectory: true)
+                .appendingPathComponent("hooks.json")
+        }
+    }
+
+    public func inspect(_ agent: SessionCandidate.Agent) -> AgentConnectionReport {
+        switch agent {
+        case .claudeCode:
+            return inspectClaude()
+        case .codex:
+            return inspectCodex()
+        case .antigravity:
+            return inspectAntigravity()
+        }
+    }
+
+    public func connect(_ agent: SessionCandidate.Agent, verifyBeforeStop: Bool? = nil) throws -> AgentConnectionReport {
+        switch agent {
+        case .claudeCode:
+            try connectClaude(verifyBeforeStop: verifyBeforeStop)
+            let report = inspectClaude()
+            guard report.status == .connected else {
+                throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
+            }
+            return report
+
+        case .codex:
+            try connectCodex()
+            let report = inspectCodex()
+            guard report.status == .connected else {
+                throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
+            }
+            return report
+
+        case .antigravity:
+            try connectAntigravity(verifyBeforeStop: verifyBeforeStop)
+            let report = inspectAntigravity()
+            guard report.status == .connected else {
+                throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
+            }
+            return report
+        }
+    }
+
+    public func disconnect(_ agent: SessionCandidate.Agent) throws -> AgentConnectionReport {
+        switch agent {
+        case .claudeCode:
+            try disconnectClaude()
+            return inspectClaude()
+        case .codex:
+            try disconnectCodex()
+            return inspectCodex()
+        case .antigravity:
+            try disconnectAntigravity()
+            return inspectAntigravity()
+        }
+    }
+
+    // MARK: - Claude Code (~/.claude/settings.json)
+
+    private func claudeHookCommand(verifyBeforeStop: Bool = false) -> String {
+        let escaped = shellQuote(helperExecutablePath)
+        let gateFlag = verifyBeforeStop ? " --verify-before-stop" : ""
+        return "\(escaped) hook --provider claude-code --marker \(Self.managedMarker)\(gateFlag)"
+    }
+
+    private func inspectClaude() -> AgentConnectionReport {
+        let url = configPath(for: .claudeCode)
+        let detected = isAgentDetected(.claudeCode)
+        let guidance = "Claude Code respects the normal workspace trust prompt; existing sessions may need a restart to load new hooks."
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return AgentConnectionReport(
+                agent: .claudeCode,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .notConnected,
+                installedHookCount: 0,
+                expectedHookCount: Self.claudeHookEvents.count,
+                approvalGuidance: guidance,
+                detail: detected ? "Not connected yet (settings.json does not exist)." : "Not detected on this system."
+            )
+        }
+
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+              let root = parsed as? [String: Any]
+        else {
+            return AgentConnectionReport(
+                agent: .claudeCode,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .malformedConfig,
+                installedHookCount: 0,
+                expectedHookCount: Self.claudeHookEvents.count,
+                approvalGuidance: guidance,
+                detail: "settings.json is not a valid JSON object; Pixel Perch will leave it untouched until fixed."
+            )
+        }
+
+        let hooks = root["hooks"] as? [String: Any] ?? [:]
+        var count = 0
+        for eventName in Self.claudeHookEvents {
+            if let entries = hooks[eventName] as? [[String: Any]],
+               entries.contains(where: isManagedClaudeMatcherGroup) {
+                count += 1
+            }
+        }
+        let stopGateEnabled = (hooks["Stop"] as? [[String: Any]] ?? []).contains(where: hasVerifyBeforeStopFlagInGroup)
+
+        let status: HookConnectionStatus
+        let detail: String
+        if count == Self.claudeHookEvents.count {
+            status = .connected
+            let gateSuffix = stopGateEnabled ? ", --verify-before-stop active" : ""
+            detail = "Connected (\(count)/\(Self.claudeHookEvents.count) Claude Code hooks installed\(gateSuffix))."
+        } else if count > 0 {
+            status = .partiallyConnected
+            detail = "Partially connected (\(count)/\(Self.claudeHookEvents.count) hooks present). Run `perch connect claude-code` to repair."
+        } else {
+            status = .notConnected
+            detail = "Not connected."
+        }
+
+        return AgentConnectionReport(
+            agent: .claudeCode,
+            configPath: url.path,
+            detectedOnSystem: detected,
+            status: status,
+            installedHookCount: count,
+            expectedHookCount: Self.claudeHookEvents.count,
+            approvalGuidance: guidance,
+            detail: detail,
+            verifyBeforeStopEnabled: stopGateEnabled
+        )
+    }
+
+    private func connectClaude(verifyBeforeStop: Bool?) throws {
+        let url = configPath(for: .claudeCode)
+        let snapshot = try readSnapshotIfExists(url: url)
+
+        var root: [String: Any]
+        if let existingData = snapshot.data {
+            if existingData.trimmingWhitespace().isEmpty {
+                root = [:]
+            } else {
+                guard let parsed = try? JSONSerialization.jsonObject(with: existingData, options: []),
+                      let dict = parsed as? [String: Any]
+                else {
+                    throw HookConfigError.malformedConfig(path: url.path, reason: "expected a valid JSON object")
+                }
+                root = dict
+            }
+        } else {
+            root = [:]
+        }
+
+        var hooks: [String: Any]
+        if let existingHooks = root["hooks"] {
+            guard let dict = existingHooks as? [String: Any] else {
+                throw HookConfigError.malformedConfig(path: url.path, reason: "'hooks' key is not a JSON object")
+            }
+            hooks = dict
+        } else {
+            hooks = [:]
+        }
+
+        let existingStopGate = (hooks["Stop"] as? [[String: Any]] ?? []).contains(where: hasVerifyBeforeStopFlagInGroup)
+        let effectiveStopGate = verifyBeforeStop ?? existingStopGate
+
+        for eventName in Self.claudeHookEvents {
+            var groups: [[String: Any]]
+            if let existing = hooks[eventName] {
+                guard let arr = existing as? [[String: Any]] else {
+                    throw HookConfigError.malformedConfig(path: url.path, reason: "'hooks.\(eventName)' is not an array of hook groups")
+                }
+                groups = arr
+            } else {
+                groups = []
+            }
+
+            let command = claudeHookCommand(verifyBeforeStop: eventName == "Stop" && effectiveStopGate)
+            let managedEntry: [String: Any] = [
+                "matcher": "",
+                "hooks": [
+                    [
+                        "type": "command",
+                        "command": command
+                    ]
+                ]
+            ]
+
+            groups.removeAll(where: isManagedClaudeMatcherGroup)
+            groups.append(managedEntry)
+            hooks[eventName] = groups
+        }
+
+        root["hooks"] = hooks
+
+        var finalData = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        finalData.append(0x0A)
+
+        try atomicWriteCheckingConcurrentEdit(url: url, data: finalData, original: snapshot)
+    }
+
+    private func hasVerifyBeforeStopFlagInGroup(_ group: [String: Any]) -> Bool {
+        guard let hooks = group["hooks"] as? [[String: Any]] else { return false }
+        return hooks.contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
+    }
+
+    private func hasVerifyBeforeStopFlag(_ hook: [String: Any]) -> Bool {
+        guard let command = hook["command"] as? String else { return false }
+        return command.contains("--verify-before-stop")
+    }
+
+    private func disconnectClaude() throws {
+        let url = configPath(for: .claudeCode)
+        let snapshot = try readSnapshotIfExists(url: url)
+        guard let existingData = snapshot.data else { return }
+
+        guard let parsed = try? JSONSerialization.jsonObject(with: existingData, options: []),
+              var root = parsed as? [String: Any]
+        else {
+            throw HookConfigError.malformedConfig(path: url.path, reason: "expected a valid JSON object")
+        }
+
+        guard var hooks = root["hooks"] as? [String: Any] else { return }
+        var changed = false
+
+        for eventName in Array(hooks.keys) {
+            guard let groups = hooks[eventName] as? [[String: Any]] else { continue }
+            let before = groups.count
+            var cleaned: [[String: Any]] = []
+            for var group in groups {
+                if let subHooks = group["hooks"] as? [[String: Any]] {
+                    let remaining = subHooks.filter { !isManagedClaudeHookCommand($0) }
+                    if remaining.count != subHooks.count {
+                        changed = true
+                    }
+                    if !remaining.isEmpty {
+                        group["hooks"] = remaining
+                        cleaned.append(group)
+                    }
+                } else {
+                    cleaned.append(group)
+                }
+            }
+            if cleaned.count != before { changed = true }
+            if cleaned.isEmpty {
+                hooks.removeValue(forKey: eventName)
+            } else {
+                hooks[eventName] = cleaned
+            }
+        }
+
+        guard changed else { return }
+        if hooks.isEmpty {
+            root.removeValue(forKey: "hooks")
+        } else {
+            root["hooks"] = hooks
+        }
+
+        var finalData = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        finalData.append(0x0A)
+        try atomicWriteCheckingConcurrentEdit(url: url, data: finalData, original: snapshot)
+    }
+
+    private func isManagedClaudeMatcherGroup(_ group: [String: Any]) -> Bool {
+        guard let hooks = group["hooks"] as? [[String: Any]] else { return false }
+        return hooks.contains(where: isManagedClaudeHookCommand)
+    }
+
+    private func isManagedClaudeHookCommand(_ hook: [String: Any]) -> Bool {
+        guard let command = hook["command"] as? String else { return false }
+        return command.contains(Self.managedMarker)
+    }
+
+    // MARK: - Codex CLI (~/.codex/config.toml)
+
+    private func codexManagedBlock() -> String {
+        let escapedPath = helperExecutablePath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return """
+        \(Self.codexBeginMarker)
+        notify = ["\(escapedPath)", "hook", "--provider", "codex", "--marker", "\(Self.managedMarker)"]
+        \(Self.codexEndMarker)
+        """
+    }
+
+    private func inspectCodex() -> AgentConnectionReport {
+        let url = configPath(for: .codex)
+        let detected = isAgentDetected(.codex)
+        let guidance = "Codex requires reviewing new or changed hooks in `/hooks` inside Codex CLI."
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .notConnected,
+                installedHookCount: 0,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: detected ? "Not connected yet (config.toml does not exist)." : "Not detected on this system."
+            )
+        }
+
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .malformedConfig,
+                installedHookCount: 0,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: "config.toml could not be read as UTF-8 text."
+            )
+        }
+
+        if let validationError = validateTOML(text) {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .malformedConfig,
+                installedHookCount: 0,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: "config.toml appears malformed (\(validationError)); Pixel Perch will leave it untouched."
+            )
+        }
+
+        let hasBegin = text.contains(Self.codexBeginMarker)
+        let hasEnd = text.contains(Self.codexEndMarker)
+        let hasMarker = text.contains(Self.managedMarker)
+
+        if hasBegin != hasEnd {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .malformedConfig,
+                installedHookCount: 0,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: "Incomplete Pixel Perch marker block found in config.toml; left untouched."
+            )
+        }
+
+        if hasBegin && hasEnd && hasMarker {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .connected,
+                installedHookCount: 1,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: "Connected (Codex notify hook installed; review in `/hooks`)."
+            )
+        }
+
+        if hasUnmanagedRootKey("notify", in: text) {
+            return AgentConnectionReport(
+                agent: .codex,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .notConnected,
+                installedHookCount: 0,
+                expectedHookCount: 1,
+                approvalGuidance: guidance,
+                detail: "Not connected (existing custom `notify` hook detected in config.toml; Pixel Perch will not overwrite it)."
+            )
+        }
+
+        return AgentConnectionReport(
+            agent: .codex,
+            configPath: url.path,
+            detectedOnSystem: detected,
+            status: .notConnected,
+            installedHookCount: 0,
+            expectedHookCount: 1,
+            approvalGuidance: guidance,
+            detail: "Not connected."
+        )
+    }
+
+    private func connectCodex() throws {
+        let url = configPath(for: .codex)
+        let snapshot = try readSnapshotIfExists(url: url)
+
+        let existingText: String
+        if let data = snapshot.data {
+            guard let decoded = String(data: data, encoding: .utf8) else {
+                throw HookConfigError.malformedConfig(path: url.path, reason: "file is not valid UTF-8")
+            }
+            if let err = validateTOML(decoded) {
+                throw HookConfigError.malformedConfig(path: url.path, reason: err)
+            }
+            existingText = decoded
+        } else {
+            existingText = ""
+        }
+
+        // Prevent duplicate root `notify` key corruption!
+        if hasUnmanagedRootKey("notify", in: existingText) {
+            throw HookConfigError.conflictingSetting(
+                path: url.path,
+                key: "notify",
+                guidance: "TOML only allows one root `notify` key. Keep your existing hook by forwarding its payload to `\(helperExecutablePath) hook --provider codex`, or remove the existing `notify` line and re-run `perch connect codex`."
+            )
+        }
+
+        let updatedText = try upsertCodexBlock(in: existingText, block: codexManagedBlock(), path: url.path)
+        if let postErr = validateTOML(updatedText) {
+            throw HookConfigError.verificationFailed(path: url.path, reason: "generated TOML failed validation (\(postErr))")
+        }
+        try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+    }
+
+    private func disconnectCodex() throws {
+        let url = configPath(for: .codex)
+        let snapshot = try readSnapshotIfExists(url: url)
+        guard let data = snapshot.data else { return }
+
+        guard let existingText = String(data: data, encoding: .utf8) else {
+            throw HookConfigError.malformedConfig(path: url.path, reason: "file is not valid UTF-8")
+        }
+        if let err = validateTOML(existingText) {
+            throw HookConfigError.malformedConfig(path: url.path, reason: err)
+        }
+
+        let updatedText = try removeCodexBlock(from: existingText, path: url.path)
+        guard updatedText != existingText else { return }
+        try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+    }
+
+    private func hasUnmanagedRootKey(_ targetKey: String, in text: String) -> Bool {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var insideManagedBlock = false
+        var insideRootTable = true
+        var bracketDepth = 0
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed == Self.codexBeginMarker {
+                insideManagedBlock = true
+                continue
+            }
+            if trimmed == Self.codexEndMarker {
+                insideManagedBlock = false
+                continue
+            }
+            if insideManagedBlock { continue }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+
+            if bracketDepth == 0 && trimmed.hasPrefix("[") {
+                insideRootTable = false
+                continue
+            }
+
+            if insideRootTable && bracketDepth == 0 {
+                if let eqIdx = trimmed.firstIndex(of: "=") {
+                    let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+                    if key == targetKey || key == "\"\(targetKey)\"" || key == "'\(targetKey)'" {
+                        return true
+                    }
+                }
+            }
+            bracketDepth = max(0, bracketDepth + netBracketDelta(in: trimmed))
+        }
+        return false
+    }
+
+    private func upsertCodexBlock(in text: String, block: String, path: String) throws -> String {
+        let hasBegin = text.contains(Self.codexBeginMarker)
+        let hasEnd = text.contains(Self.codexEndMarker)
+        if hasBegin != hasEnd {
+            throw HookConfigError.malformedConfig(path: path, reason: "unmatched Pixel Perch marker comment")
+        }
+
+        if let beginRange = text.range(of: Self.codexBeginMarker),
+           let endRange = text.range(of: Self.codexEndMarker),
+           beginRange.lowerBound <= endRange.lowerBound {
+            var replaced = text
+            replaced.replaceSubrange(beginRange.lowerBound..<endRange.upperBound, with: block)
+            return replaced.hasSuffix("\n") ? replaced : replaced + "\n"
+        }
+
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var bracketDepth = 0
+        var firstTableIdx: Int?
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if bracketDepth == 0 && trimmed.hasPrefix("[") {
+                firstTableIdx = idx
+                break
+            }
+            bracketDepth = max(0, bracketDepth + netBracketDelta(in: trimmed))
+        }
+
+        if let firstTableIdx {
+            var out = Array(lines[..<firstTableIdx])
+            while out.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+                out.removeLast()
+            }
+            if !out.isEmpty { out.append("") }
+            out.append(block)
+            out.append("")
+            out.append(contentsOf: lines[firstTableIdx...])
+            let joined = out.joined(separator: "\n")
+            return joined.hasSuffix("\n") ? joined : joined + "\n"
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return block + "\n"
+        }
+        return trimmed + "\n\n" + block + "\n"
+    }
+
+    private func removeCodexBlock(from text: String, path: String) throws -> String {
+        let hasBegin = text.contains(Self.codexBeginMarker)
+        let hasEnd = text.contains(Self.codexEndMarker)
+        if hasBegin != hasEnd {
+            throw HookConfigError.malformedConfig(path: path, reason: "unmatched Pixel Perch marker comment")
+        }
+        guard let beginRange = text.range(of: Self.codexBeginMarker),
+              let endRange = text.range(of: Self.codexEndMarker),
+              beginRange.lowerBound <= endRange.lowerBound
+        else { return text }
+
+        let lower = beginRange.lowerBound
+        var upper = endRange.upperBound
+        if upper < text.endIndex && text[upper] == "\n" {
+            upper = text.index(after: upper)
+        }
+        if lower > text.startIndex {
+            let prev = text.index(before: lower)
+            if text[prev] == "\n" && upper < text.endIndex && text[upper] == "\n" {
+                upper = text.index(after: upper)
+            }
+        }
+        var result = text
+        result.removeSubrange(lower..<upper)
+        let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "" : cleaned + "\n"
+    }
+
+    /// Structural TOML validator supporting double/single-quoted strings, triple-quoted multiline strings,
+    /// multiline arrays/inline tables, comments, and duplicate root-key detection.
+    private func validateTOML(_ text: String) -> String? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var inTripleDouble = false
+        var inTripleSingle = false
+        var bracketDepth = 0
+        var braceDepth = 0
+        var currentTable = ""
+        var seenKeysByTable: [String: Set<String>] = [:]
+
+        for (idx, rawLine) in lines.enumerated() {
+            let lineNum = idx + 1
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            // Handle multiline triple-quoted string continuation
+            if inTripleDouble || inTripleSingle {
+                let delim = inTripleDouble ? "\"\"\"" : "'''"
+                if let range = rawLine.range(of: delim) {
+                    if inTripleDouble { inTripleDouble = false } else { inTripleSingle = false }
+                    let remainder = String(rawLine[range.upperBound...])
+                    let delta = scanLineSyntax(remainder, lineNum: lineNum, inTripleDouble: &inTripleDouble, inTripleSingle: &inTripleSingle)
+                    if let err = delta.error { return err }
+                    bracketDepth += delta.bracketDelta
+                    braceDepth += delta.braceDelta
+                }
+                continue
+            }
+
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+
+            // Table header `[table]` or `[[array_table]]` when not inside an array/inline table
+            if bracketDepth == 0 && braceDepth == 0 && trimmed.hasPrefix("[") {
+                let isArrayTable = trimmed.hasPrefix("[[")
+                let closingToken = isArrayTable ? "]]" : "]"
+                // Strip trailing comment outside quotes
+                guard let closeRange = trimmed.range(of: closingToken) else {
+                    return "unclosed table header on line \(lineNum)"
+                }
+                let headerBody = String(trimmed[trimmed.startIndex..<closeRange.upperBound])
+                currentTable = isArrayTable ? "\(headerBody)#\(lineNum)" : headerBody
+                continue
+            }
+
+            let wasTopLevelStatement = (bracketDepth == 0 && braceDepth == 0)
+            if wasTopLevelStatement {
+                guard let eqIdx = trimmed.firstIndex(of: "=") else {
+                    return "expected 'key = value' on line \(lineNum)"
+                }
+                let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+                guard !key.isEmpty else {
+                    return "empty key on line \(lineNum)"
+                }
+                var keys = seenKeysByTable[currentTable] ?? []
+                if !keys.insert(key).inserted {
+                    return "duplicate key '\(key)' on line \(lineNum)"
+                }
+                seenKeysByTable[currentTable] = keys
+            }
+
+            let scan = scanLineSyntax(trimmed, lineNum: lineNum, inTripleDouble: &inTripleDouble, inTripleSingle: &inTripleSingle)
+            if let err = scan.error { return err }
+            bracketDepth += scan.bracketDelta
+            braceDepth += scan.braceDelta
+            if bracketDepth < 0 { return "unexpected ']' on line \(lineNum)" }
+            if braceDepth < 0 { return "unexpected '}' on line \(lineNum)" }
+        }
+
+        if inTripleDouble || inTripleSingle { return "unterminated multiline string" }
+        if bracketDepth != 0 { return "unclosed '[' array" }
+        if braceDepth != 0 { return "unclosed '{' inline table" }
+        return nil
+    }
+
+    private struct LineSyntaxResult {
+        var bracketDelta: Int = 0
+        var braceDelta: Int = 0
+        var error: String?
+    }
+
+    private func scanLineSyntax(
+        _ line: String,
+        lineNum: Int,
+        inTripleDouble: inout Bool,
+        inTripleSingle: inout Bool
+    ) -> LineSyntaxResult {
+        var res = LineSyntaxResult()
+        let chars = Array(line)
+        var i = 0
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+
+        while i < chars.count {
+            let ch = chars[i]
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+
+            // Outside quotes: check comment first
+            if ch == "#" { break }
+
+            // Check triple quotes
+            if i + 2 < chars.count && ch == "\"" && chars[i + 1] == "\"" && chars[i + 2] == "\"" {
+                inTripleDouble.toggle()
+                i += 3
+                continue
+            }
+            if i + 2 < chars.count && ch == "'" && chars[i + 1] == "'" && chars[i + 2] == "'" {
+                inTripleSingle.toggle()
+                i += 3
+                continue
+            }
+
+            if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            } else if ch == "[" {
+                res.bracketDelta += 1
+            } else if ch == "]" {
+                res.bracketDelta -= 1
+            } else if ch == "{" {
+                res.braceDelta += 1
+            } else if ch == "}" {
+                res.braceDelta -= 1
+            }
+            i += 1
+        }
+
+        if inDouble || inSingle {
+            res.error = "unterminated string on line \(lineNum)"
+        }
+        return res
+    }
+
+    private func netBracketDelta(in line: String) -> Int {
+        var td = false
+        var ts = false
+        return scanLineSyntax(line, lineNum: 0, inTripleDouble: &td, inTripleSingle: &ts).bracketDelta
+    }
+
+    // MARK: - Antigravity IDE / CLI (~/.gemini/config/hooks.json)
+
+    private func antigravityHookCommand(verifyBeforeStop: Bool = false) -> String {
+        let escaped = shellQuote(helperExecutablePath)
+        let gateFlag = verifyBeforeStop ? " --verify-before-stop" : ""
+        return "\(escaped) hook --provider antigravity --marker \(Self.managedMarker)\(gateFlag)"
+    }
+
+    private func inspectAntigravity() -> AgentConnectionReport {
+        let url = configPath(for: .antigravity)
+        let detected = isAgentDetected(.antigravity)
+        let guidance = "Antigravity loads user hooks from ~/.gemini/config/hooks.json automatically on the next session or turn; Pixel Perch hooks are strictly read-only unless --verify-before-stop is enabled."
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return AgentConnectionReport(
+                agent: .antigravity,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .notConnected,
+                installedHookCount: 0,
+                expectedHookCount: 4,
+                approvalGuidance: guidance,
+                detail: detected ? "Not connected yet (hooks.json does not exist)." : "Not detected on this system."
+            )
+        }
+
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+              let root = parsed as? [String: Any]
+        else {
+            return AgentConnectionReport(
+                agent: .antigravity,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .malformedConfig,
+                installedHookCount: 0,
+                expectedHookCount: 4,
+                approvalGuidance: guidance,
+                detail: "hooks.json is not a valid JSON object; Pixel Perch will leave it untouched until fixed."
+            )
+        }
+
+        guard let perchHook = root["pixel-perch"] as? [String: Any] else {
+            return AgentConnectionReport(
+                agent: .antigravity,
+                configPath: url.path,
+                detectedOnSystem: detected,
+                status: .notConnected,
+                installedHookCount: 0,
+                expectedHookCount: 4,
+                approvalGuidance: guidance,
+                detail: "Not connected."
+            )
+        }
+
+        var count = 0
+        for flatEvent in ["SessionStart", "Stop"] {
+            if let list = perchHook[flatEvent] as? [[String: Any]],
+               list.contains(where: isManagedClaudeHookCommand) {
+                count += 1
+            }
+        }
+        for groupedEvent in ["PreToolUse", "PostToolUse"] {
+            if let groups = perchHook[groupedEvent] as? [[String: Any]],
+               groups.contains(where: isManagedClaudeMatcherGroup) {
+                count += 1
+            }
+        }
+        let stopGateEnabled = (perchHook["Stop"] as? [[String: Any]] ?? [])
+            .contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
+
+        let status: HookConnectionStatus
+        let detail: String
+        if count == 4 {
+            status = .connected
+            let gateSuffix = stopGateEnabled ? ", --verify-before-stop active" : ""
+            detail = "Connected (4/4 Antigravity lifecycle hooks installed in hooks.json\(gateSuffix))."
+        } else if count > 0 {
+            status = .partiallyConnected
+            detail = "Partially connected (\(count)/4 Antigravity hooks present). Run `perch connect antigravity` to repair."
+        } else {
+            status = .notConnected
+            detail = "Not connected."
+        }
+
+        return AgentConnectionReport(
+            agent: .antigravity,
+            configPath: url.path,
+            detectedOnSystem: detected,
+            status: status,
+            installedHookCount: count,
+            expectedHookCount: 4,
+            approvalGuidance: guidance,
+            detail: detail,
+            verifyBeforeStopEnabled: stopGateEnabled
+        )
+    }
+
+    private func connectAntigravity(verifyBeforeStop: Bool?) throws {
+        let url = configPath(for: .antigravity)
+        let snapshot = try readSnapshotIfExists(url: url)
+
+        var root: [String: Any]
+        if let existingData = snapshot.data {
+            if existingData.trimmingWhitespace().isEmpty {
+                root = [:]
+            } else {
+                guard let parsed = try? JSONSerialization.jsonObject(with: existingData, options: []),
+                      let dict = parsed as? [String: Any]
+                else {
+                    throw HookConfigError.malformedConfig(path: url.path, reason: "expected a valid JSON object")
+                }
+                root = dict
+            }
+        } else {
+            root = [:]
+        }
+
+        let existingStopGate = ((root["pixel-perch"] as? [String: Any])?["Stop"] as? [[String: Any]] ?? [])
+            .contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
+        let effectiveStopGate = verifyBeforeStop ?? existingStopGate
+
+        let handler: [String: Any] = [
+            "type": "command",
+            "command": antigravityHookCommand(verifyBeforeStop: false),
+            "timeout": 5
+        ]
+        let stopHandler: [String: Any] = [
+            "type": "command",
+            "command": antigravityHookCommand(verifyBeforeStop: effectiveStopGate),
+            "timeout": 5
+        ]
+        let grouped: [[String: Any]] = [
+            [
+                "matcher": "*",
+                "hooks": [handler]
+            ]
+        ]
+
+        root["pixel-perch"] = [
+            "enabled": true,
+            "SessionStart": [handler],
+            "PreToolUse": grouped,
+            "PostToolUse": grouped,
+            "Stop": [stopHandler]
+        ] as [String: Any]
+
+        var finalData = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        finalData.append(0x0A)
+        try atomicWriteCheckingConcurrentEdit(url: url, data: finalData, original: snapshot)
+    }
+
+    private func disconnectAntigravity() throws {
+        let url = configPath(for: .antigravity)
+        let snapshot = try readSnapshotIfExists(url: url)
+        guard let existingData = snapshot.data else { return }
+
+        guard let parsed = try? JSONSerialization.jsonObject(with: existingData, options: []),
+              var root = parsed as? [String: Any]
+        else {
+            throw HookConfigError.malformedConfig(path: url.path, reason: "expected a valid JSON object")
+        }
+
+        guard root.removeValue(forKey: "pixel-perch") != nil else { return }
+
+        var finalData = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        finalData.append(0x0A)
+        try atomicWriteCheckingConcurrentEdit(url: url, data: finalData, original: snapshot)
+    }
+
+    // MARK: - Atomic IO & Permission Preservation
+
+    private struct FileSnapshot {
+        let existed: Bool
+        let data: Data?
+        let posixPermissions: NSNumber?
+    }
+
+    private func readSnapshotIfExists(url: URL) throws -> FileSnapshot {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            return FileSnapshot(existed: false, data: nil, posixPermissions: nil)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            let perms = attrs[.posixPermissions] as? NSNumber
+            return FileSnapshot(existed: true, data: data, posixPermissions: perms)
+        } catch {
+            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
+        }
+    }
+
+    private func atomicWriteCheckingConcurrentEdit(url: URL, data: Data, original: FileSnapshot) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+        } catch {
+            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
+        }
+
+        // Re-check disk contents right before swapping to detect concurrent edits.
+        let existsNow = fm.fileExists(atPath: url.path)
+        if original.existed != existsNow {
+            throw HookConfigError.concurrentModification(path: url.path)
+        }
+        if original.existed {
+            let currentData = try? Data(contentsOf: url)
+            if currentData != original.data {
+                throw HookConfigError.concurrentModification(path: url.path)
+            }
+        }
+
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).pixelperch.tmp.\(UUID().uuidString)")
+        do {
+            try data.write(to: tempURL, options: .atomic)
+            let targetPerms = original.posixPermissions ?? NSNumber(value: Int16(0o600))
+            try fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: tempURL.path)
+
+            if existsNow {
+                if rename(tempURL.path, url.path) != 0 {
+                    let err = String(cString: strerror(errno))
+                    throw HookConfigError.ioFailed(path: url.path, reason: err)
+                }
+            } else {
+                try fm.moveItem(at: tempURL, to: url)
+            }
+            try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: url.path)
+        } catch let configErr as HookConfigError {
+            try? fm.removeItem(at: tempURL)
+            throw configErr
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
+        }
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        if value.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "/" || $0 == "." || $0 == "-" || $0 == "_" }) {
+            return value
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+private extension Data {
+    func trimmingWhitespace() -> Data {
+        guard let str = String(data: self, encoding: .utf8) else { return self }
+        return Data(str.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    }
+}
