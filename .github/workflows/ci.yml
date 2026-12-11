@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    name: Swift 6 Tests (Linux)
+    runs-on: ubuntu-24.04
+    container:
+      image: swift:6.0.3-noble
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build all targets
+        run: swift build
+      - name: Run test suite
+        run: swift test
+      - name: Smoke test CLI
+        run: |
+          .build/debug/perch --version
+          .build/debug/perch demo
+          .build/debug/perch-discover --json
+
+  test-macos:
+    name: Swift 6 Tests & App Build (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Swift version
+        run: swift --version
+      - name: Build all targets including PixelPerchApp
+        run: swift build
+      - name: Run test suite
+        run: swift test
+      - name: Smoke test CLI
+        run: |
+          .build/debug/perch --version
+          .build/debug/perch demo
+          .build/debug/perch-discover --json

@@ -1,21 +1,40 @@
 # Developing Pixel Perch
 
-Work in small pull requests against `main`. Each PR should deliver one behavior or answer one technical question. Use a branch such as `codex/session-discovery`, open a draft when there is something to review, and squash merge after the checks pass and the change has been reviewed.
+Work in small, focused pull requests against `main`. Each PR should deliver one clear behavior or answer one technical question. Open a draft when there is something to review, and squash merge after CI passes and the change has been reviewed.
 
-## Working with Codex
+## Local Setup & Verification
 
-Start with **GPT-6.2 Sol at medium reasoning** for a feature, bug fix, or regression test. Raise the reasoning effort when a task spans several steps and needs repeated verification. Use **GPT-6.2 Astra** when a decision is expensive to reverse or a failure crosses several boundaries, such as missing hook events combined with reused terminal identifiers.
+Requires Swift 6.0+ (macOS 14+ for the menu bar app; Linux or macOS for the core libraries, CLI, and full unit test suite).
 
-Give each task the behavior, constraints, and a way to verify it. Record decisions that affect future work in [the architecture](ARCHITECTURE.md). Keep the PR description focused on the behavior and the evidence.
+```sh
+swift build
+swift test
+swift run perch demo
+swift run perch doctor
+```
 
-## Checkpoints
+Record architectural decisions that affect future work in [ARCHITECTURE.md](ARCHITECTURE.md). Keep PR descriptions focused on user-visible behavior, verification evidence, and edge cases.
+
+## Module Boundaries
+
+| Module | Responsibility |
+| --- | --- |
+| `SessionDiscovery` | Read-only local process discovery (macOS `Darwin` & Linux `/proc`), interactive filtering, and terminal/IDE host detection |
+| `SessionCore` | Single-writer `SessionStore` actor, deduplication, late-event & PID-reuse guards, trustworthy summaries, and `0600`/`0700` `LocalEventJournal` |
+| `AgentAdapters` | Allowlist-only payload translators (`ClaudeCodeAdapter`, `CodexAdapter`, `AntigravityAdapter`) and safe atomic `HookConfigManager` |
+| `FocusAdapters` | Verified tab/window focus routing (`AppleTerminalFocusAdapter`, `ITerm2FocusAdapter`, `EditorFocusAdapter`) that never guesses |
+| `ArtPacks` | Manifest validation, path-traversal & sprite-bounds safety, and built-in 8-bit character fallback |
+| `PerchCLI` / `Perch` / `PerchDiscover` | Human-friendly & `--json` CLI commands (`discover`, `status`, `connect`, `disconnect`, `doctor`, `focus`, `packs`, `demo`, `privacy`, `hook`) |
+| `PixelPerchApp` | macOS 14+ quiet menu bar + non-activating floating perch panel (`#if os(macOS)`) |
+
+## Verification Checkpoints
 
 | Checkpoint | Evidence to include in the PR |
 | --- | --- |
-| Discover local sessions | Start two agent processes in the same checkout and see two distinct live candidates. Verify process exit, missing start events and PID reuse. |
-| Focus the exact Terminal tab | Move a tab between windows and verify that it still opens. Close the tab and confirm that selecting its old session leaves the current window alone. |
+| Discover local sessions | Start two agent processes in the same checkout and see two distinct live candidates. Verify process exit, npm/nvm/Bun wrappers, `-p`/`exec` exclusion, and PID reuse. |
+| Focus the exact tab or IDE window | Move a Terminal tab between windows and verify that it still opens. Close the tab and confirm that selecting its old session leaves the current window alone. |
 | Build the quiet menu bar | Replay a burst of session events while typing in another app. Confirm that the shelf never takes focus or opens by itself. |
-| Connect an agent | Verify first-time setup, reconnect, and disconnect with unrelated hooks present. Test the flow when the user declines Automation access. |
-| Add Codex through the same interface | Compare equivalent Claude Code and Codex events and verify the resulting session states. |
+| Connect an agent safely | Verify first-time setup, idempotent reconnect, surgical disconnect with unrelated hooks present, conflicting TOML key refusal, and malformed config safety. |
+| Cross-provider parity | Compare equivalent Claude Code, Codex CLI, and Antigravity events and verify identical session states with zero leaked prompts or secrets. |
 
-Run the package checks locally when the package exists. Include a short manual Mac test when a change touches Terminal, onboarding or the menu bar. Attach a screenshot or short recording for visible changes. Keep a regression case for failures we can reproduce, such as duplicate events or a late event arriving after a session exits.
+Include a short manual Mac test when a change touches Apple Terminal, iTerm2, IDE focus, onboarding, or the menu bar UI. Attach a screenshot or short recording for visible changes, and keep a regression test for every reproduced bug.
