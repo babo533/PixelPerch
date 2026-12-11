@@ -120,11 +120,11 @@ public struct ArtPackLoader: Sendable {
         manifest: ArtPackManifest(
             packId: "pixel-perch-classic",
             formatVersion: "1.0",
-            name: "Classic 8-Bit Perch (Owl, Robin, Cat, Penguin)",
+            name: "Classic Crew (Pip, Moss, Fig, Sunny)",
             author: "Pixel Perch",
-            spriteSheet: "builtin://classic-perch.png",
-            frameWidth: 32,
-            frameHeight: 32,
+            spriteSheet: "builtin://classic-crew.png",
+            frameWidth: ClassicCrewSprites.spriteWidth,
+            frameHeight: ClassicCrewSprites.spriteHeight,
             animations: [
                 "idle": .init(row: 0, frameCount: 2, frameDurationMs: 650),
                 "typing": .init(row: 1, frameCount: 4, frameDurationMs: 180),
@@ -135,8 +135,8 @@ public struct ArtPackLoader: Sendable {
         ),
         isBuiltIn: true,
         spriteSheetURL: nil,
-        imageWidth: 128,
-        imageHeight: 160
+        imageWidth: ClassicCrewSprites.spriteWidth * 4,
+        imageHeight: ClassicCrewSprites.spriteHeight * 5
     )
 
     public init() {}

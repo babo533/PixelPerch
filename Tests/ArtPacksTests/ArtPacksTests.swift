@@ -115,3 +115,28 @@ private func makeMinimalPNG(width: Int, height: Int) -> Data {
     }
 }
 
+@Test func classicCrewSpritesAndGrassyIslandMatchOfficialDesignSpec() {
+    for character in ClassicCrewSprites.CharacterID.allCases {
+        let grid = ClassicCrewSprites.sprite(for: character)
+        #expect(grid.width == 32)
+        #expect(grid.height == 30)
+        #expect(grid.pixels.count > 150)
+        #expect(grid.pixels.allSatisfy { $0.x >= 0 && $0.x < 32 && $0.y >= 0 && $0.y < 30 })
+    }
+
+    // Verify signature colors from Pip, Moss, Fig, Sunny
+    #expect(ClassicCrewSprites.sprite(for: .pip).pixels.contains { $0.color == .init(hex: 0xFD8B44) })
+    #expect(ClassicCrewSprites.sprite(for: .moss).pixels.contains { $0.color == .init(hex: 0xFA6C58) })
+    #expect(ClassicCrewSprites.sprite(for: .fig).pixels.contains { $0.color == .init(hex: 0xB8A0EB) })
+    #expect(ClassicCrewSprites.sprite(for: .sunny).pixels.contains { $0.color == .init(hex: 0xFFCE4F) })
+
+    // Verify 176x17 grassy island platform
+    let island = ClassicCrewSprites.grassyIsland()
+    #expect(island.width == 176)
+    #expect(island.height == 17)
+    #expect(island.pixels.count > 2000)
+    #expect(island.pixels.contains { $0.color == .init(hex: 0xC0EA80) })
+    #expect(island.pixels.contains { $0.color == .init(hex: 0xB27D67) })
+}
+
+

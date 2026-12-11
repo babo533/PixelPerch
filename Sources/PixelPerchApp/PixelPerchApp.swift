@@ -24,15 +24,15 @@ final class QuietPerchPanel: NSPanel {
         level = .floating
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = true
+        hasShadow = false
         hidesOnDeactivate = false
         // Stay out of full-screen spaces by default so coding/writing stays undisturbed.
         collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
     }
 }
 
-/// Manages the optional compact corner floating perch window, showing or hiding it immediately
-/// without ever activating the app or moving any user window.
+/// Manages the optional compact corner floating perch window (Pip, Moss, Fig, Sunny on their grassy island),
+/// showing or hiding it immediately without ever activating the app or moving any user window.
 @MainActor
 final class FloatingPerchController {
     private var panel: QuietPerchPanel?
@@ -41,14 +41,14 @@ final class FloatingPerchController {
         if visible {
             if panel == nil {
                 let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-                let width: CGFloat = 240
-                let height: CGFloat = 68
+                let width: CGFloat = 340
+                let height: CGFloat = 210
                 let origin = NSPoint(
-                    x: screenFrame.maxX - width - 16,
-                    y: screenFrame.minY + 16
+                    x: screenFrame.maxX - width - 18,
+                    y: screenFrame.minY + 18
                 )
                 let created = QuietPerchPanel(contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)))
-                created.contentView = NSHostingView(rootView: FloatingPerchStripView(model: model))
+                created.contentView = NSHostingView(rootView: FloatingPerchIslandView(model: model))
                 panel = created
             }
             panel?.orderFrontRegardless()
@@ -58,124 +58,83 @@ final class FloatingPerchController {
     }
 }
 
-/// Crisp procedural 8-bit pixel-art character renderer (8x8 pixel grid) with built-in palettes
-/// for Owl, Robin, Cat, Penguin, Fox, and Frog — respecting Reduce Motion automatically.
+/// Renders an exact 32x30 pixel-art Classic Crew character (Pip, Moss, Fig, or Sunny)
+/// directly from `ClassicCrewSprites` with crisp pixelated scaling and Reduce Motion support.
 struct PixelSpriteView: View {
     let characterId: String
     let animationState: CharacterAnimationState
     let reduceMotion: Bool
-    var size: CGFloat = 24
+    var width: CGFloat = 48
+
+    private var height: CGFloat {
+        width * CGFloat(ClassicCrewSprites.spriteHeight) / CGFloat(ClassicCrewSprites.spriteWidth)
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.35, paused: reduceMotion || animationState == .idle)) { timeline in
-            let frame = reduceMotion ? 0 : Int(timeline.date.timeIntervalSinceReferenceDate * 3.0) % 2
-            Canvas { context, canvasSize in
-                let grid = Self.spriteGrid(for: characterId)
-                let palette = Self.palette(for: characterId, state: animationState)
-                let cols = 8
-                let rows = 8
-                let cellW = canvasSize.width / CGFloat(cols)
-                let cellH = canvasSize.height / CGFloat(rows)
-                let yOffset: CGFloat = (!reduceMotion && (animationState == .typing || animationState == .celebrate) && frame == 1) ? -cellH * 0.5 : 0
+        let crewMember = ClassicCrewSprites.CharacterID.from(characterId: characterId)
+        let grid = ClassicCrewSprites.sprite(
+            for: crewMember,
+            showAlert: animationState == .alert,
+            showSleep: animationState == .sleeping || (crewMember == .fig && animationState == .idle),
+            showSparkle: animationState == .celebrate
+        )
 
-                for (r, rowStr) in grid.enumerated() {
-                    for (c, ch) in rowStr.enumerated() {
-                        guard let color = palette[ch] else { continue }
-                        let rect = CGRect(
-                            x: CGFloat(c) * cellW,
-                            y: CGFloat(r) * cellH + yOffset,
-                            width: ceil(cellW),
-                            height: ceil(cellH)
-                        )
-                        context.fill(Path(rect), with: .color(color))
-                    }
+        TimelineView(.animation(minimumInterval: 0.36, paused: reduceMotion || animationState == .idle)) { timeline in
+            let frame = reduceMotion ? 0 : Int(timeline.date.timeIntervalSinceReferenceDate * 2.8) % 2
+            let hopOffset: CGFloat = (!reduceMotion && (animationState == .typing || animationState == .celebrate) && frame == 1) ? -2.0 : 0.0
+
+            Canvas { context, size in
+                let cellW = size.width / CGFloat(grid.width)
+                let cellH = size.height / CGFloat(grid.height)
+                for pixel in grid.pixels {
+                    let color = Color(
+                        red: Double(pixel.color.r) / 255.0,
+                        green: Double(pixel.color.g) / 255.0,
+                        blue: Double(pixel.color.b) / 255.0,
+                        opacity: Double(pixel.color.a) / 255.0
+                    )
+                    let rect = CGRect(
+                        x: floor(CGFloat(pixel.x) * cellW),
+                        y: floor(CGFloat(pixel.y) * cellH + hopOffset),
+                        width: ceil(cellW),
+                        height: ceil(cellH)
+                    )
+                    context.fill(Path(rect), with: .color(color))
                 }
             }
-            .frame(width: size, height: size)
+            .frame(width: width, height: height)
         }
         .accessibilityHidden(true)
     }
+}
 
-    private static func spriteGrid(for id: String) -> [String] {
-        switch id {
-        case "owl":
-            return [
-                "..P..P..",
-                ".PPPPPP.",
-                ".PWEPWE.",
-                ".PPBBPP.",
-                ".PPPPPP.",
-                "..PCCP..",
-                "..PPPP..",
-                "..B..B.."
-            ]
-        case "cat":
-            return [
-                ".P....P.",
-                ".PP..PP.",
-                ".PPPPPP.",
-                ".PWEPWE.",
-                ".PPCCPP.",
-                "..PPPP..",
-                ".PPPPPP.",
-                "..P..P.."
-            ]
-        case "penguin":
-            return [
-                "..PPPP..",
-                ".PPPPPP.",
-                ".PWEPWE.",
-                ".PPBBPP.",
-                ".PWWWWP.",
-                ".PWWWWP.",
-                "..PPPP..",
-                "..B..B.."
-            ]
-        case "fox":
-            return [
-                ".P....P.",
-                ".PP..PP.",
-                ".PPPPPP.",
-                ".PWEPWE.",
-                ".PPWWPP.",
-                "..PWWP..",
-                "..PPPP..",
-                "..B..B.."
-            ]
-        default: // robin / frog
-            return [
-                "..PPPP..",
-                ".PPPPPP.",
-                ".PWEPWE.",
-                ".PPBBPP.",
-                ".PCCCCP.",
-                "..PPPP..",
-                "..PPPP..",
-                "..B..B.."
-            ]
-        }
-    }
+/// Renders the exact 176x17 grassy floating island platform from `ClassicCrewSprites.grassyIsland()`.
+struct GrassyIslandView: View {
+    private static let cachedIsland = ClassicCrewSprites.grassyIsland()
 
-    private static func palette(for id: String, state: CharacterAnimationState) -> [Character: Color] {
-        let primary: Color
-        let chest: Color
-        switch id {
-        case "owl": primary = Color(red: 0.48, green: 0.36, blue: 0.68); chest = Color(red: 0.85, green: 0.80, blue: 0.92)
-        case "robin": primary = Color(red: 0.25, green: 0.56, blue: 0.82); chest = Color(red: 0.91, green: 0.45, blue: 0.30)
-        case "cat": primary = Color(red: 0.86, green: 0.55, blue: 0.28); chest = Color(red: 0.97, green: 0.88, blue: 0.74)
-        case "penguin": primary = Color(red: 0.20, green: 0.24, blue: 0.32); chest = .white
-        case "fox": primary = Color(red: 0.89, green: 0.42, blue: 0.18); chest = .white
-        default: primary = Color(red: 0.26, green: 0.68, blue: 0.42); chest = Color(red: 0.76, green: 0.93, blue: 0.75)
+    var body: some View {
+        Canvas { context, size in
+            let grid = Self.cachedIsland
+            let cellW = size.width / CGFloat(grid.width)
+            let cellH = size.height / CGFloat(grid.height)
+            for pixel in grid.pixels {
+                let color = Color(
+                    red: Double(pixel.color.r) / 255.0,
+                    green: Double(pixel.color.g) / 255.0,
+                    blue: Double(pixel.color.b) / 255.0,
+                    opacity: Double(pixel.color.a) / 255.0
+                )
+                let rect = CGRect(
+                    x: floor(CGFloat(pixel.x) * cellW),
+                    y: floor(CGFloat(pixel.y) * cellH),
+                    width: ceil(cellW),
+                    height: ceil(cellH)
+                )
+                context.fill(Path(rect), with: .color(color))
+            }
         }
-        let beak: Color = (state == .alert) ? .orange : Color(red: 0.95, green: 0.73, blue: 0.22)
-        let dimOpacity: Double = (state == .sleeping) ? 0.55 : 1.0
-        return [
-            "P": primary.opacity(dimOpacity),
-            "C": chest.opacity(dimOpacity),
-            "W": Color.white.opacity(dimOpacity),
-            "E": Color.black.opacity(dimOpacity),
-            "B": beak
-        ]
+        .aspectRatio(CGFloat(ClassicCrewSprites.islandWidth) / CGFloat(ClassicCrewSprites.islandHeight), contentMode: .fit)
+        .accessibilityHidden(true)
     }
 }
 
@@ -189,8 +148,10 @@ final class ShelfViewModel: ObservableObject {
         unreadCount: 0
     )
     @Published var selectedSessionId: String?
+    @Published var hoveredSessionId: String?
     @Published var connectionReports: [AgentConnectionReport] = []
     @Published var lastStatusBanner: String?
+    @Published var showGrassPlatform: Bool = true
     @Published var showFloatingPerch: Bool = false {
         didSet {
             floatingController.setVisible(showFloatingPerch, model: self)
@@ -307,65 +268,129 @@ final class ShelfViewModel: ObservableObject {
     }
 }
 
-/// Compact floating corner strip showing up to 6 perched 8-bit characters + overflow badge.
-struct FloatingPerchStripView: View {
+/// Optional floating corner "Pixel Perch" view featuring Pip, Moss, Fig, and Sunny
+/// perched on the 176x17 grassy island with a crisp retro speech bubble on hover/selection.
+struct FloatingPerchIslandView: View {
     @ObservedObject var model: ShelfViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var paperColor: Color {
+        colorScheme == .dark ? Color(red: 0.153, green: 0.145, blue: 0.208) : Color(red: 1.0, green: 0.988, blue: 0.949)
+    }
+
+    private var inkBorder: Color {
+        Color(red: 0.188, green: 0.165, blue: 0.255)
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            if model.snapshot.sessions.isEmpty {
-                PixelSpriteView(characterId: "owl", animationState: .sleeping, reduceMotion: reduceMotion, size: 24)
-                Text("Quiet perch")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(model.snapshot.sessions.prefix(6), id: \.id) { session in
-                    Button {
-                        model.focus(session: session)
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
+        let displayedSessions = Array(model.snapshot.sessions.prefix(4))
+        let highlighted = displayedSessions.first(where: { $0.id == model.hoveredSessionId })
+            ?? displayedSessions.first(where: \.needsAttention)
+            ?? displayedSessions.first
+
+        VStack(spacing: 0) {
+            if let active = highlighted {
+                let crew = ClassicCrewSprites.CharacterID.from(characterId: active.characterId)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(active.projectName)
+                            .font(.system(size: 13, weight: .bold))
+                        Spacer()
+                        Text(stateBadgeText(for: active))
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(badgeColor(for: active).opacity(0.18))
+                            .foregroundStyle(badgeColor(for: active))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    Text(active.digestSummary)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(2)
+                    HStack {
+                        Text("\(crew.displayName) · \(active.provider.displayName)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            model.showFloatingPerch = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Hide floating perch")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: 256, alignment: .leading)
+                .background(paperColor)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(inkBorder, lineWidth: 2.5))
+                .shadow(color: inkBorder, radius: 0, x: 0, y: 3)
+                .padding(.bottom, 8)
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                if displayedSessions.isEmpty {
+                    PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: reduceMotion, width: 64)
+                } else {
+                    ForEach(displayedSessions, id: \.id) { session in
+                        Button {
+                            model.focus(session: session)
+                        } label: {
                             PixelSpriteView(
                                 characterId: session.characterId,
                                 animationState: session.animationState,
                                 reduceMotion: reduceMotion,
-                                size: 26
+                                width: 68
                             )
-                            if session.needsAttention {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 7, height: 7)
-                            }
                         }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            model.hoveredSessionId = hovering ? session.id : nil
+                        }
+                        .accessibilityLabel(session.accessibleStatusLabel)
                     }
-                    .buttonStyle(.plain)
-                    .help("\(session.projectName) (\(session.provider.displayName)) — \(session.digestSummary)")
-                    .accessibilityLabel(session.accessibleStatusLabel)
-                }
-                if model.snapshot.sessions.count > 6 {
-                    Text("+\(model.snapshot.sessions.count - 6)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
             }
+            .padding(.horizontal, 12)
 
-            Button {
-                model.showFloatingPerch = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            if model.showGrassPlatform {
+                GrassyIslandView()
+                    .frame(width: 316)
+                    .offset(y: -1)
             }
-            .buttonStyle(.plain)
-            .help("Hide floating perch")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        .padding(8)
+        .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 6)
+    }
+
+    private func stateBadgeText(for session: SessionSnapshot) -> String {
+        switch session.state {
+        case .awaitingApproval: return "Needs you"
+        case .working: return "Working"
+        case .readyForReview: return "Review"
+        case .idle: return "Idle"
+        case .stale: return "Stale"
+        }
+    }
+
+    private func badgeColor(for session: SessionSnapshot) -> Color {
+        switch session.state {
+        case .awaitingApproval: return Color(red: 0.90, green: 0.34, blue: 0.30)
+        case .working: return Color(red: 0.85, green: 0.45, blue: 0.16)
+        case .readyForReview: return Color(red: 0.18, green: 0.56, blue: 0.40)
+        case .idle, .stale: return Color(red: 0.50, green: 0.38, blue: 0.72)
+        }
     }
 }
 
+/// "Pocket Roster" menu bar popover listing sessions with Needs you pinned first,
+/// crisp 50px Classic Crew sprites, keyboard navigation (↑↓↩⎋), and onboarding status.
 struct SessionPopoverView: View {
     @ObservedObject var model: ShelfViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -378,22 +403,32 @@ struct SessionPopoverView: View {
                     .font(.headline)
                 Spacer()
                 if model.snapshot.pendingApprovalCount > 0 {
-                    Text("\(model.snapshot.pendingApprovalCount) needs input")
+                    Text("\(model.snapshot.pendingApprovalCount) needs you")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.2))
+                        .background(Color.red.opacity(0.15))
+                        .foregroundStyle(Color.red)
                         .clipShape(Capsule())
+                } else {
+                    Text("\(model.snapshot.sessions.count) session\(model.snapshot.sessions.count == 1 ? "" : "s")")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
             }
 
             if model.snapshot.listOrder.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Waiting for first session")
-                        .font(.subheadline.weight(.medium))
-                    Text("Open Claude Code, Codex CLI, or Antigravity in your terminal or IDE. Sessions appear automatically without stealing focus.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: reduceMotion, width: 48)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Waiting for first session")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Start Claude Code, Codex CLI, or Antigravity in your terminal or IDE.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
                     ForEach(model.connectionReports, id: \.agent) { report in
                         HStack(spacing: 6) {
@@ -420,53 +455,49 @@ struct SessionPopoverView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(model.snapshot.listOrder, id: \.id) { session in
+                            let crew = ClassicCrewSprites.CharacterID.from(characterId: session.characterId)
                             Button {
                                 model.selectedSessionId = session.id
                                 model.focus(session: session)
                             } label: {
-                                HStack(alignment: .top, spacing: 8) {
+                                HStack(alignment: .center, spacing: 10) {
                                     PixelSpriteView(
                                         characterId: session.characterId,
                                         animationState: session.animationState,
                                         reduceMotion: reduceMotion,
-                                        size: 24
+                                        width: 46
                                     )
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
                                             Text(session.projectName)
                                                 .font(.subheadline.weight(.semibold))
-                                            Text(session.provider.displayName)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                            if session.needsAttention {
-                                                Circle()
-                                                    .fill(Color.orange)
-                                                    .frame(width: 7, height: 7)
-                                                    .accessibilityLabel("Awaiting input")
-                                            }
+                                            Text(session.needsAttention ? "Needs you" : session.provider.displayName)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(session.needsAttention ? Color.red : .secondary)
                                         }
                                         Text(session.digestSummary)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(2)
-                                    }
-                                    Spacer()
-                                    if !session.focusAvailable {
-                                        Text("No focus")
-                                            .font(.caption2)
+                                        Text("\(crew.displayName) · \(session.terminalApp?.displayName ?? "Terminal")")
+                                            .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(.tertiary)
                                     }
+                                    Spacer()
+                                    Image(systemName: session.focusAvailable ? "arrow.up.right" : "eye")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .padding(6)
+                                .padding(7)
                                 .background(model.selectedSessionId == session.id ? Color.accentColor.opacity(0.14) : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(session.accessibleStatusLabel)
                         }
                     }
                 }
-                .frame(maxHeight: 320)
+                .frame(maxHeight: 330)
             }
 
             if let message = model.lastStatusBanner {
@@ -482,6 +513,11 @@ struct SessionPopoverView: View {
                 Toggle("Floating perch", isOn: $model.showFloatingPerch)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                if model.showFloatingPerch {
+                    Toggle("Grass", isOn: $model.showGrassPlatform)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.mini)
+                }
                 Spacer()
                 Button("Quit") {
                     NSApplication.shared.terminate(nil)
@@ -490,7 +526,7 @@ struct SessionPopoverView: View {
             }
         }
         .padding(12)
-        .frame(width: 350)
+        .frame(width: 376)
         .focusable()
         .onKeyPress(.upArrow) {
             model.moveSelection(delta: -1)

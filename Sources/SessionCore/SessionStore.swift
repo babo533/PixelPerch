@@ -4,7 +4,7 @@ import SessionDiscovery
 /// Single-writer actor that owns all live session state transitions, deduplication,
 /// approval tracking, late-event suppression, PID-reuse reconciliation, and trustworthy summaries.
 public actor SessionStore {
-    public static let defaultCharacterRoster = ["owl", "robin", "cat", "penguin", "fox", "frog"]
+    public static let defaultCharacterRoster = ["pip", "moss", "fig", "sunny"]
 
     private struct MutableSession {
         let id: String
