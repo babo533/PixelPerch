@@ -40,11 +40,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 echo "Building Pixel Perch (release)..."
-swift build -c release --product perch --product perch-discover
+swift build -c release --product perch
+swift build -c release --product perch-discover
+BIN_DIR="$(swift build -c release --show-bin-path)"
 
 mkdir -p "$PREFIX"
-install -m 0755 ".build/release/perch" "$PREFIX/perch"
-install -m 0755 ".build/release/perch-discover" "$PREFIX/perch-discover"
+install -m 0755 "$BIN_DIR/perch" "$PREFIX/perch"
+install -m 0755 "$BIN_DIR/perch-discover" "$PREFIX/perch-discover"
 
 echo "Installed:"
 echo "  $PREFIX/perch"
@@ -59,7 +61,7 @@ if [ "$BUILD_APP" -eq 1 ]; then
   swift build -c release --product PixelPerchApp
   APP_DIR="$HOME/Applications/PixelPerch.app"
   mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-  install -m 0755 ".build/release/PixelPerchApp" "$APP_DIR/Contents/MacOS/PixelPerchApp"
+  install -m 0755 "$BIN_DIR/PixelPerchApp" "$APP_DIR/Contents/MacOS/PixelPerchApp"
   cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -88,6 +90,9 @@ if [ "$BUILD_APP" -eq 1 ]; then
 </dict>
 </plist>
 PLIST
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  fi
   echo "Installed macOS app bundle: $APP_DIR"
 fi
 
