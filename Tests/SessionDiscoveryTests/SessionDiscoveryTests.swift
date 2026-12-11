@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SessionDiscovery
 
@@ -17,25 +18,170 @@ import Testing
     #expect(candidates.map(\.process.pid) == [11, 12])
 }
 
-@Test func keepsSeparateRunsAndDeduplicatesIdenticalObservations() {
-    let first = process(11, path: "/usr/local/bin/claude")
-    let second = process(12, path: "/usr/local/bin/claude", terminal: "/dev/ttys002")
-    let reusedPID = process(11, start: 200, path: "/usr/local/bin/claude")
+@Test func detectsNodeBunNvmVoltaWrappersAndPlatformSuffixedBinaries() {
+    let processes = [
+        process(
+            21,
+            path: "/opt/homebrew/Cellar/node/22.11.0/bin/node",
+            arguments: ["node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"]
+        ),
+        process(
+            22,
+            path: "/Users/dev/.nvm/versions/node/v22.12.0/bin/node",
+            arguments: ["node", "--no-warnings", "/Users/dev/.nvm/versions/node/v22.12.0/bin/claude"]
+        ),
+        process(
+            23,
+            path: "/Users/dev/.volta/tools/image/node/22.11.0/bin/node",
+            arguments: ["node", "/Users/dev/.volta/tools/image/packages/@openai/codex/bin/codex.js"]
+        ),
+        process(
+            24,
+            path: "/Users/dev/.bun/bin/bun",
+            arguments: ["bun", "/Users/dev/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"]
+        ),
+        process(
+            25,
+            path: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex-aarch64-apple-darwin"
+        ),
+        process(
+            26,
+            path: "/opt/antigravity/bin/agy",
+            terminalApp: .antigravityIDE
+        ),
+        // Inline `node -e` mentioning claude should NOT match
+        process(
+            27,
+            path: "/opt/homebrew/bin/node",
+            arguments: ["node", "-e", "console.log('claude')"]
+        )
+    ]
 
-    let candidates = SessionDiscovery.candidates(in: [second, first, second])
-    let later = SessionDiscovery.candidates(in: [reusedPID])
+    let candidates = SessionDiscovery.candidates(in: processes)
 
-    #expect(candidates.map(\.process.pid) == [11, 12])
-    #expect(candidates.map(\.terminal) == ["/dev/ttys001", "/dev/ttys002"])
-    #expect(candidates.first?.process != later.first?.process)
+    #expect(candidates.map(\.process.pid) == [21, 22, 23, 24, 25, 26])
+    #expect(candidates.map(\.agent) == [.claudeCode, .claudeCode, .codex, .claudeCode, .codex, .antigravity])
+}
+
+@Test func supportsPrereleaseSemVerAndRejectsSignedMalformedVersions() {
+    let processes = [
+        process(31, path: "/Users/dev/.local/share/claude/versions/2.1.337-beta.1"),
+        process(32, path: "/Users/dev/.local/share/claude/versions/2.1.337-rc.2"),
+        process(33, path: "/Users/dev/.local/share/claude/versions/2.1.337+build.42"),
+        process(34, path: "/Users/dev/.local/share/claude/versions/-1.0.0"),
+        process(35, path: "/Users/dev/.local/share/claude/versions/+2.1.3")
+    ]
+
+    let candidates = SessionDiscovery.candidates(in: processes)
+
+    #expect(candidates.map(\.process.pid) == [31, 32, 33])
+}
+
+@Test func rejectsUntrustedPathsInvalidTerminalsAndNonInteractiveInvocations() {
+    let processes = [
+        // Untrusted random binaries named claude/codex
+        process(41, path: "/tmp/claude"),
+        process(42, path: "/Users/dev/work/my-go-app/bin/claude"),
+        process(43, path: "/Users/dev/games/codex"),
+        // Invalid / revoked TTY paths (`devname_r` returning "??")
+        process(44, path: "/usr/local/bin/claude", terminal: "/dev/??"),
+        process(45, path: "/usr/local/bin/claude", terminal: "/dev/"),
+        // Non-interactive one-shots with inherited TTY
+        process(46, path: "/usr/local/bin/claude", arguments: ["claude", "-p", "summarize this diff"]),
+        process(47, path: "/usr/local/bin/claude", arguments: ["claude", "--version"]),
+        process(48, path: "/opt/homebrew/bin/codex", arguments: ["codex", "exec", "run tests"]),
+        process(49, path: "/opt/antigravity/bin/agy", arguments: ["agy", "--help"]),
+        // Valid interactive run with flags
+        process(50, path: "/usr/local/bin/claude", arguments: ["claude", "--model", "opus"], cwd: "/Users/dev/work/PixelPerch", terminalApp: .appleTerminal)
+    ]
+
+    let report = SessionDiscovery.analyze(processes: processes)
+
+    #expect(report.candidates.map(\.process.pid) == [50])
+    #expect(report.candidates.first?.projectName == "PixelPerch")
+    #expect(report.candidates.first?.terminalApp == .appleTerminal)
+    #expect(report.diagnostics.contains { $0.pid == 41 && $0.outcome == .skippedUntrustedPath })
+    #expect(report.diagnostics.contains { $0.pid == 44 && $0.outcome == .skippedInvalidTerminal })
+    #expect(report.diagnostics.contains { $0.pid == 46 && $0.outcome == .skippedNonInteractive })
+    #expect(report.diagnostics.contains { $0.pid == 48 && $0.outcome == .skippedNonInteractive })
+}
+
+@Test func deduplicatesWrapperParentWhenChildBinaryRunsOnSameTerminal() {
+    let parentWrapper = LocalProcess(
+        identity: .init(pid: 100, startSeconds: 100, startMicroseconds: 0),
+        parentPid: 90,
+        executablePath: "/opt/homebrew/bin/node",
+        arguments: ["node", "/opt/homebrew/bin/codex"],
+        terminal: "/dev/ttys004",
+        workingDirectory: "/Users/dev/work/api",
+        terminalApp: .iTerm2
+    )
+    let childBinary = LocalProcess(
+        identity: .init(pid: 101, startSeconds: 100, startMicroseconds: 500),
+        parentPid: 100,
+        executablePath: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex-aarch64-apple-darwin",
+        arguments: ["codex"],
+        terminal: "/dev/ttys004",
+        workingDirectory: "/Users/dev/work/api",
+        terminalApp: .iTerm2
+    )
+
+    let report = SessionDiscovery.analyze(processes: [parentWrapper, childBinary])
+
+    #expect(report.candidates.map(\.process.pid) == [101])
+    #expect(report.diagnostics.contains { $0.pid == 100 && $0.outcome == .skippedWrapperParent })
+}
+
+@Test func keepsSeparateRunsDeduplicatesObservationsAndSortsDeterministically() {
+    let first = process(11, start: 100, path: "/usr/local/bin/claude", terminal: "/dev/ttys001")
+    let second = process(12, start: 100, path: "/usr/local/bin/claude", terminal: "/dev/ttys002")
+    let reusedPID = process(11, start: 200, path: "/usr/local/bin/claude", terminal: "/dev/ttys001")
+
+    let candidates = SessionDiscovery.candidates(in: [second, reusedPID, first, second])
+
+    #expect(candidates.map(\.process) == [first.identity, reusedPID.identity, second.identity])
+    #expect(candidates.first?.process != reusedPID.identity)
+}
+
+@Test func publicTypesAreSendableAcrossSwift6Actors() async {
+    actor Collector {
+        var stored: [SessionCandidate] = []
+        func save(_ items: [SessionCandidate]) { stored = items }
+    }
+
+    let collector = Collector()
+    let discovered = await Task.detached {
+        SessionDiscovery.candidates(in: [
+            LocalProcess(
+                identity: .init(pid: 77, startSeconds: 500, startMicroseconds: 12),
+                executablePath: "/usr/local/bin/claude",
+                terminal: "/dev/ttys009",
+                workingDirectory: "/Users/dev/work/app",
+                terminalApp: .antigravityIDE
+            )
+        ])
+    }.value
+
+    await collector.save(discovered)
+    let count = await collector.stored.count
+    #expect(count == 1)
 }
 
 private func process(
-    _ pid: Int32, start: UInt64 = 100, path: String, terminal: String? = "/dev/ttys001"
+    _ pid: Int32,
+    start: UInt64 = 100,
+    path: String,
+    arguments: [String] = [],
+    terminal: String? = "/dev/ttys001",
+    cwd: String? = nil,
+    terminalApp: SessionCandidate.TerminalApp? = nil
 ) -> LocalProcess {
     LocalProcess(
         identity: .init(pid: pid, startSeconds: start, startMicroseconds: 0),
         executablePath: path,
-        terminal: terminal
+        arguments: arguments,
+        terminal: terminal,
+        workingDirectory: cwd,
+        terminalApp: terminalApp
     )
 }
