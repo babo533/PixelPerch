@@ -26,6 +26,7 @@ final class QuietPerchPanel: NSPanel {
         isOpaque = false
         hasShadow = false
         hidesOnDeactivate = false
+        isMovableByWindowBackground = true
         // Stay out of full-screen spaces by default so coding/writing stays undisturbed.
         collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
     }
@@ -140,6 +141,8 @@ struct GrassyIslandView: View {
 
 @MainActor
 final class ShelfViewModel: ObservableObject {
+    private static let floatingPerchDefaultsKey = "PixelPerch.showFloatingPerch"
+
     @Published var snapshot: ShelfSnapshot = ShelfSnapshot(
         generatedAt: Date(),
         sessions: [],
@@ -152,8 +155,9 @@ final class ShelfViewModel: ObservableObject {
     @Published var connectionReports: [AgentConnectionReport] = []
     @Published var lastStatusBanner: String?
     @Published var showGrassPlatform: Bool = true
-    @Published var showFloatingPerch: Bool = false {
+    @Published var showFloatingPerch: Bool {
         didSet {
+            UserDefaults.standard.set(showFloatingPerch, forKey: Self.floatingPerchDefaultsKey)
             floatingController.setVisible(showFloatingPerch, model: self)
         }
     }
@@ -168,8 +172,25 @@ final class ShelfViewModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
 
     init() {
+        let saved = UserDefaults.standard.object(forKey: Self.floatingPerchDefaultsKey) as? Bool
+        self.showFloatingPerch = saved ?? true
         refreshConnections()
         startPolling()
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didFinishLaunchingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.floatingController.setVisible(self.showFloatingPerch, model: self)
+            }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self else { return }
+            self.floatingController.setVisible(self.showFloatingPerch, model: self)
+        }
     }
 
     func startPolling() {
