@@ -69,11 +69,12 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 exitCode: exitCode,
                 cancelled: cancelled
             )
+            let editedCount = isEditTool(toolName) ? 1 : nil
             return makeEvent(
                 kind: .toolFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                verifiedOutcome: outcome, context: context
+                verifiedOutcome: outcome, editedFileCount: editedCount, context: context
             )
 
         case "permissionrequest", "permission_request":

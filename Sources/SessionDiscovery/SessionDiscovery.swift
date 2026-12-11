@@ -53,10 +53,11 @@ public struct SessionCandidate: Codable, Equatable, Hashable, Sendable {
             }
         }
 
-        /// Whether Pixel Perch has a verified tab/window focus adapter for this terminal or IDE.
+        /// Whether Pixel Perch has a verified tab/window/pane focus adapter for this terminal or IDE.
         public var supportsVerifiedTabFocus: Bool {
             switch self {
-            case .appleTerminal, .iTerm2, .antigravityIDE, .vscode, .cursor, .windsurf:
+            case .appleTerminal, .iTerm2, .tmux, .kitty, .wezterm,
+                 .antigravityIDE, .vscode, .cursor, .windsurf:
                 return true
             default:
                 return false
@@ -100,6 +101,9 @@ public struct SessionCandidate: Codable, Equatable, Hashable, Sendable {
     public let terminalApp: TerminalApp?
     public let executablePath: String?
     public let detectionSource: String?
+    public let gitBranch: String?
+    public let gitCheckoutRoot: String?
+    public let isGitWorktree: Bool?
 
     public init(
         agent: Agent,
@@ -109,7 +113,10 @@ public struct SessionCandidate: Codable, Equatable, Hashable, Sendable {
         projectName: String? = nil,
         terminalApp: TerminalApp? = nil,
         executablePath: String? = nil,
-        detectionSource: String? = nil
+        detectionSource: String? = nil,
+        gitBranch: String? = nil,
+        gitCheckoutRoot: String? = nil,
+        isGitWorktree: Bool? = nil
     ) {
         self.agent = agent
         self.process = process
@@ -119,6 +126,9 @@ public struct SessionCandidate: Codable, Equatable, Hashable, Sendable {
         self.terminalApp = terminalApp
         self.executablePath = executablePath
         self.detectionSource = detectionSource
+        self.gitBranch = gitBranch
+        self.gitCheckoutRoot = gitCheckoutRoot
+        self.isGitWorktree = isGitWorktree
     }
 
     public static func deriveProjectName(from workingDirectory: String?) -> String? {
@@ -302,6 +312,7 @@ public struct SessionDiscovery: Sendable {
                 continue
             }
 
+            let git = GitContext.resolve(workingDirectory: record.process.workingDirectory)
             let candidate = SessionCandidate(
                 agent: record.match.agent,
                 process: record.process.identity,
@@ -309,7 +320,10 @@ public struct SessionDiscovery: Sendable {
                 workingDirectory: record.process.workingDirectory,
                 terminalApp: record.process.terminalApp,
                 executablePath: record.process.executablePath,
-                detectionSource: record.match.source
+                detectionSource: record.match.source,
+                gitBranch: git?.branch,
+                gitCheckoutRoot: git?.checkoutRoot,
+                isGitWorktree: git?.isWorktree
             )
             candidates.append(candidate)
             diagnostics.append(.init(

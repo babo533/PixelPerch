@@ -15,31 +15,34 @@ public enum FocusOutcome: Codable, Equatable, Sendable {
     }
 }
 
-/// A verified live target that a focus adapter must validate before switching windows or tabs.
+/// A verified live target that a focus adapter must validate before switching windows, tabs, or panes.
 public struct FocusTarget: Codable, Equatable, Sendable {
     public let agent: SessionCandidate.Agent
     public let process: SessionCandidate.ProcessIdentity?
     public let terminal: String?
     public let terminalApp: SessionCandidate.TerminalApp
     public let workingDirectory: String?
+    public let conversationId: String?
 
     public init(
         agent: SessionCandidate.Agent,
         process: SessionCandidate.ProcessIdentity? = nil,
         terminal: String? = nil,
         terminalApp: SessionCandidate.TerminalApp,
-        workingDirectory: String? = nil
+        workingDirectory: String? = nil,
+        conversationId: String? = nil
     ) {
         self.agent = agent
         self.process = process
         self.terminal = terminal
         self.terminalApp = terminalApp
         self.workingDirectory = workingDirectory
+        self.conversationId = conversationId
     }
 }
 
-/// Injectable script/command runner so Apple Terminal, iTerm2, and IDE focus adapters
-/// can be thoroughly tested on both macOS and Linux CI.
+/// Injectable script/command runner so Apple Terminal, iTerm2, tmux, kitty, WezTerm,
+/// and IDE focus adapters can be thoroughly tested on both macOS and Linux CI.
 public struct CommandExecutionResult: Sendable, Equatable {
     public let exitCode: Int32
     public let stdout: String
@@ -82,7 +85,7 @@ public struct ProcessCommandRunner: CommandRunner {
     }
 }
 
-/// Abstraction implemented by each terminal or IDE focus adapter.
+/// Abstraction implemented by each terminal, multiplexer, or IDE focus adapter.
 public protocol FocusAdapter: Sendable {
     var supportedApps: Set<SessionCandidate.TerminalApp> { get }
     func focus(target: FocusTarget) -> FocusOutcome
@@ -99,6 +102,9 @@ public struct FocusCoordinator: Sendable {
         adapters: [any FocusAdapter] = [
             AppleTerminalFocusAdapter(),
             ITerm2FocusAdapter(),
+            TmuxFocusAdapter(),
+            KittyFocusAdapter(),
+            WezTermFocusAdapter(),
             EditorFocusAdapter()
         ]
     ) {
@@ -121,7 +127,7 @@ public struct FocusCoordinator: Sendable {
             }
         }
 
-        // 2. Find an adapter supporting this terminal or IDE host.
+        // 2. Find an adapter supporting this terminal, multiplexer, or IDE host.
         guard let adapter = adapters.first(where: { $0.supportedApps.contains(target.terminalApp) }) else {
             return .unavailable(reason: "Verified tab focus is not yet available for \(target.terminalApp.displayName). Tracking continues normally.")
         }

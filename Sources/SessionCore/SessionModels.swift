@@ -96,6 +96,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
     public let terminalApp: SessionCandidate.TerminalApp?
     public let workingDirectory: String?
     public let projectName: String?
+    public let gitBranch: String?
+    public let gitCheckoutRoot: String?
     public let turnId: String?
     public let toolId: String?
     public let subagentId: String?
@@ -119,6 +121,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         terminalApp: SessionCandidate.TerminalApp? = nil,
         workingDirectory: String? = nil,
         projectName: String? = nil,
+        gitBranch: String? = nil,
+        gitCheckoutRoot: String? = nil,
         turnId: String? = nil,
         toolId: String? = nil,
         subagentId: String? = nil,
@@ -141,6 +145,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         self.terminalApp = terminalApp
         self.workingDirectory = workingDirectory
         self.projectName = projectName ?? SessionCandidate.deriveProjectName(from: workingDirectory)
+        self.gitBranch = gitBranch
+        self.gitCheckoutRoot = gitCheckoutRoot
         self.turnId = turnId
         self.toolId = toolId
         self.subagentId = subagentId
@@ -150,6 +156,34 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         self.requestUnmatched = requestUnmatched
         self.verifiedOutcome = verifiedOutcome
         self.editedFileCount = editedFileCount
+    }
+
+    public func withEventId(_ newEventId: String) -> SessionEvent {
+        SessionEvent(
+            schemaVersion: schemaVersion,
+            eventId: newEventId,
+            provider: provider,
+            sessionId: sessionId,
+            launchId: launchId,
+            kind: kind,
+            timestamp: timestamp,
+            process: process,
+            terminal: terminal,
+            terminalApp: terminalApp,
+            workingDirectory: workingDirectory,
+            projectName: projectName,
+            gitBranch: gitBranch,
+            gitCheckoutRoot: gitCheckoutRoot,
+            turnId: turnId,
+            toolId: toolId,
+            subagentId: subagentId,
+            activityHint: activityHint,
+            requestId: requestId,
+            requestLabel: requestLabel,
+            requestUnmatched: requestUnmatched,
+            verifiedOutcome: verifiedOutcome,
+            editedFileCount: editedFileCount
+        )
     }
 }
 
@@ -164,6 +198,49 @@ public struct PendingRequest: Codable, Equatable, Hashable, Sendable {
         self.label = label
         self.createdAt = createdAt
         self.needsChecking = needsChecking
+    }
+}
+
+public enum LoopAlert: Codable, Equatable, Hashable, Sendable {
+    case testFailureLoop(count: Int)
+    case buildFailureLoop(count: Int)
+
+    public var count: Int {
+        switch self {
+        case let .testFailureLoop(count), let .buildFailureLoop(count):
+            return count
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case let .testFailureLoop(count):
+            return "stuck in test loop (\(count)x)"
+        case let .buildFailureLoop(count):
+            return "stuck in build loop (\(count)x)"
+        }
+    }
+}
+
+public struct CollisionWarning: Codable, Equatable, Hashable, Sendable {
+    public let conflictingSessionIds: [String]
+    public let conflictingCharacters: [String]
+    public let checkoutRoot: String
+    public let branch: String?
+    public let recommendation: String
+
+    public init(
+        conflictingSessionIds: [String],
+        conflictingCharacters: [String],
+        checkoutRoot: String,
+        branch: String?,
+        recommendation: String
+    ) {
+        self.conflictingSessionIds = conflictingSessionIds
+        self.conflictingCharacters = conflictingCharacters
+        self.checkoutRoot = checkoutRoot
+        self.branch = branch
+        self.recommendation = recommendation
     }
 }
 
@@ -210,6 +287,8 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
     public let launchId: String
     public let projectName: String
     public let workingDirectory: String?
+    public let gitBranch: String?
+    public let gitCheckoutRoot: String?
     public let terminal: String?
     public let terminalApp: SessionCandidate.TerminalApp?
     public let process: SessionCandidate.ProcessIdentity?
@@ -224,23 +303,99 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
     public let revision: UInt64
     public let lastSeenRevision: UInt64
     public let focusAvailable: Bool
+    public let consecutiveFailureCount: Int
+    public let loopAlert: LoopAlert?
+    public let hasUnverifiedEdits: Bool
+    public let collisionWarning: CollisionWarning?
     public let lastUpdatedAt: Date
+
+    public init(
+        id: String,
+        characterSlot: Int,
+        characterId: String,
+        provider: SessionCandidate.Agent,
+        sessionId: String,
+        launchId: String,
+        projectName: String,
+        workingDirectory: String?,
+        gitBranch: String? = nil,
+        gitCheckoutRoot: String? = nil,
+        terminal: String?,
+        terminalApp: SessionCandidate.TerminalApp?,
+        process: SessionCandidate.ProcessIdentity?,
+        connectionState: ConnectionState,
+        state: SessionState,
+        animationState: CharacterAnimationState,
+        activityLabel: String,
+        digestSummary: String,
+        pendingRequests: [PendingRequest],
+        activeSubagentCount: Int,
+        milestones: [SessionMilestone],
+        revision: UInt64,
+        lastSeenRevision: UInt64,
+        focusAvailable: Bool,
+        consecutiveFailureCount: Int = 0,
+        loopAlert: LoopAlert? = nil,
+        hasUnverifiedEdits: Bool = false,
+        collisionWarning: CollisionWarning? = nil,
+        lastUpdatedAt: Date
+    ) {
+        self.id = id
+        self.characterSlot = characterSlot
+        self.characterId = characterId
+        self.provider = provider
+        self.sessionId = sessionId
+        self.launchId = launchId
+        self.projectName = projectName
+        self.workingDirectory = workingDirectory
+        self.gitBranch = gitBranch
+        self.gitCheckoutRoot = gitCheckoutRoot
+        self.terminal = terminal
+        self.terminalApp = terminalApp
+        self.process = process
+        self.connectionState = connectionState
+        self.state = state
+        self.animationState = animationState
+        self.activityLabel = activityLabel
+        self.digestSummary = digestSummary
+        self.pendingRequests = pendingRequests
+        self.activeSubagentCount = activeSubagentCount
+        self.milestones = milestones
+        self.revision = revision
+        self.lastSeenRevision = lastSeenRevision
+        self.focusAvailable = focusAvailable
+        self.consecutiveFailureCount = consecutiveFailureCount
+        self.loopAlert = loopAlert
+        self.hasUnverifiedEdits = hasUnverifiedEdits
+        self.collisionWarning = collisionWarning
+        self.lastUpdatedAt = lastUpdatedAt
+    }
 
     public var hasUnreadUpdates: Bool {
         revision > lastSeenRevision
     }
 
     public var needsAttention: Bool {
-        !pendingRequests.isEmpty
+        !pendingRequests.isEmpty || loopAlert != nil || collisionWarning != nil
     }
 
     public var accessibleStatusLabel: String {
+        var badges: [String] = []
         if !pendingRequests.isEmpty {
             let count = pendingRequests.count
-            let suffix = count == 1 ? "approval needed" : "\(count) approvals needed"
-            return "\(projectName) (\(provider.displayName)): \(suffix) — \(digestSummary)"
+            badges.append(count == 1 ? "approval needed" : "\(count) approvals needed")
         }
-        return "\(projectName) (\(provider.displayName)): \(activityLabel)"
+        if let loopAlert {
+            badges.append(loopAlert.summary)
+        }
+        if let collisionWarning {
+            badges.append("checkout collision with \(collisionWarning.conflictingCharacters.joined(separator: ", "))")
+        }
+        let branchSuffix = gitBranch.map { " on \($0)" } ?? ""
+        if !badges.isEmpty {
+            return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(badges.joined(separator: ", ")) — \(digestSummary)"
+        }
+        return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(activityLabel)"
     }
 }
 
@@ -248,22 +403,28 @@ public struct ShelfSnapshot: Codable, Equatable, Sendable {
     public let generatedAt: Date
     /// Stable character-slot order for the floating perch so characters never jump slots.
     public let sessions: [SessionSnapshot]
-    /// Priority order for the compact session list (pending approvals first, then unread, then most recent).
+    /// Priority order for the compact session list (pending approvals/alerts first, then unread, then most recent).
     public let listOrder: [SessionSnapshot]
     public let pendingApprovalCount: Int
     public let unreadCount: Int
+    public let loopAlertCount: Int
+    public let collisionCount: Int
 
     public init(
         generatedAt: Date,
         sessions: [SessionSnapshot],
         listOrder: [SessionSnapshot],
         pendingApprovalCount: Int,
-        unreadCount: Int
+        unreadCount: Int,
+        loopAlertCount: Int = 0,
+        collisionCount: Int = 0
     ) {
         self.generatedAt = generatedAt
         self.sessions = sessions
         self.listOrder = listOrder
         self.pendingApprovalCount = pendingApprovalCount
         self.unreadCount = unreadCount
+        self.loopAlertCount = loopAlertCount
+        self.collisionCount = collisionCount
     }
 }

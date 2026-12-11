@@ -276,3 +276,62 @@ import Testing
     #expect(e1.launchId != e2.launchId)
 }
 
+@Test func claudeAndCodexPostToolUseTrackEditsWithoutDoubleCounting() async throws {
+    let claude = ClaudeCodeAdapter()
+    let codex = CodexAdapter()
+    let ctx = HookLaunchContext(terminal: "/dev/ttys004", terminalApp: .appleTerminal)
+
+    let preEdit = try claude.translate(payload: Data(#"{"hook_event_name":"PreToolUse","session_id":"s-ed","tool_use_id":"tu-1","tool_name":"Write"}"#.utf8), context: ctx)
+    let postEdit = try claude.translate(payload: Data(#"{"hook_event_name":"PostToolUse","session_id":"s-ed","tool_use_id":"tu-1","tool_name":"Write"}"#.utf8), context: ctx)
+    let postEditOnly = try claude.translate(payload: Data(#"{"hook_event_name":"PostToolUse","session_id":"s-ed","tool_use_id":"tu-2","tool_name":"MultiEdit"}"#.utf8), context: ctx)
+    #expect(postEdit.editedFileCount == 1)
+    #expect(postEditOnly.editedFileCount == 1)
+
+    let store = SessionStore()
+    await store.apply(preEdit)
+    await store.apply(postEdit)
+    let afterDedup = try #require(await store.snapshot().sessions.first)
+    #expect(afterDedup.hasUnverifiedEdits == true)
+
+    await store.apply(SessionEvent(eventId: "pass-1", provider: .claudeCode, sessionId: "s-ed", launchId: afterDedup.launchId, kind: .toolFinished, verifiedOutcome: .testsPassed))
+    await store.apply(postEditOnly)
+    let afterPostOnly = try #require(await store.snapshot().sessions.first)
+    #expect(afterPostOnly.hasUnverifiedEdits == true)
+
+    let codexPascal = try codex.translate(payload: Data(#"{"hook_event_name":"PostToolUse","session_id":"cx-1","call_id":"call-9","tool_name":"apply_patch"}"#.utf8), context: ctx)
+    #expect(codexPascal.kind == .toolFinished)
+    #expect(codexPascal.editedFileCount == 1)
+}
+
+@Test func hookConfigManagerTogglesAndPreservesVerifyBeforeStopFlag() throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-vbs-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+
+    let manager = HookConfigManager(homeDirectory: tempHome, environment: [:], helperExecutablePath: "/usr/local/bin/perch")
+
+    // Enable verifyBeforeStop on Claude & Antigravity
+    let cEnabled = try manager.connect(.claudeCode, verifyBeforeStop: true)
+    let aEnabled = try manager.connect(.antigravity, verifyBeforeStop: true)
+    #expect(cEnabled.verifyBeforeStopEnabled == true)
+    #expect(aEnabled.verifyBeforeStopEnabled == true)
+
+    let claudeText = try String(contentsOf: manager.configPath(for: .claudeCode), encoding: .utf8)
+    let agyText = try String(contentsOf: manager.configPath(for: .antigravity), encoding: .utf8)
+    #expect(claudeText.contains("--verify-before-stop"))
+    #expect(agyText.contains("--verify-before-stop"))
+
+    // Calling connect(agent, verifyBeforeStop: nil) preserves existing choice
+    let cPreserved = try manager.connect(.claudeCode)
+    let aPreserved = try manager.connect(.antigravity)
+    #expect(cPreserved.verifyBeforeStopEnabled == true)
+    #expect(aPreserved.verifyBeforeStopEnabled == true)
+
+    // Calling connect(agent, verifyBeforeStop: false) removes it cleanly
+    let cDisabled = try manager.connect(.claudeCode, verifyBeforeStop: false)
+    let aDisabled = try manager.connect(.antigravity, verifyBeforeStop: false)
+    #expect(cDisabled.verifyBeforeStopEnabled == false)
+    #expect(aDisabled.verifyBeforeStopEnabled == false)
+}
+
+

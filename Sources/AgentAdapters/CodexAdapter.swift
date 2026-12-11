@@ -42,7 +42,7 @@ public struct CodexAdapter: AgentAdapter {
                 context: context
             )
 
-        case "pre-tool-use", "pre_tool_use", "tool-start", "tool_started":
+        case "pre-tool-use", "pre_tool_use", "pretooluse", "tool-start", "tool_started":
             let hint = PrivacySafeClassifier.activityHint(toolName: toolName, commandCategoryHint: commandCategory)
             let editedCount = isEditTool(toolName) ? 1 : nil
             return makeEvent(
@@ -52,7 +52,7 @@ public struct CodexAdapter: AgentAdapter {
                 activityHint: hint, editedFileCount: editedCount, context: context
             )
 
-        case "post-tool-use", "post_tool_use", "tool-end", "tool_finished":
+        case "post-tool-use", "post_tool_use", "posttooluse", "tool-end", "tool_finished":
             let exitCode = SafeJSONObject.intValue(in: dict, keys: ["exit_code", "exit-code", "exitCode"])
             let cancelled = SafeJSONObject.boolValue(in: dict, keys: ["cancelled", "aborted"])
             let outcome = PrivacySafeClassifier.verifiedOutcome(
@@ -61,11 +61,12 @@ public struct CodexAdapter: AgentAdapter {
                 exitCode: exitCode,
                 cancelled: cancelled
             )
+            let editedCount = isEditTool(toolName) ? 1 : nil
             return makeEvent(
                 kind: .toolFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                verifiedOutcome: outcome, context: context
+                verifiedOutcome: outcome, editedFileCount: editedCount, context: context
             )
 
         case "approval-requested", "approval_requested", "permission-request", "permission_request":

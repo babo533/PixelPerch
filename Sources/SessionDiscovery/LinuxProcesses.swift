@@ -180,8 +180,22 @@ enum LinuxProcesses {
                     return app
                 }
             }
+            if let comm = try? String(contentsOfFile: "\(base)/comm", encoding: .utf8) {
+                let clean = comm.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let app = SessionDiscovery.terminalApp(fromProcessName: clean) {
+                    return app
+                }
+            }
             guard let stat = parseStat(base: base), stat.ppid > 1 else { break }
             currentPid = stat.ppid
+        }
+
+        // Fallback for single-instance daemon terminals (kitty, WezTerm, tmux) via child env markers
+        if let envData = try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(startPid)/environ")) {
+            let entries = envData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+            if entries.contains(where: { $0.hasPrefix("TMUX=") }) { return .tmux }
+            if entries.contains(where: { $0.hasPrefix("KITTY_WINDOW_ID=") }) { return .kitty }
+            if entries.contains(where: { $0.hasPrefix("WEZTERM_PANE=") }) { return .wezterm }
         }
         return nil
     }

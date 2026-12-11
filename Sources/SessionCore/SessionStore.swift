@@ -2,9 +2,11 @@ import Foundation
 import SessionDiscovery
 
 /// Single-writer actor that owns all live session state transitions, deduplication,
-/// approval tracking, late-event suppression, PID-reuse reconciliation, and trustworthy summaries.
+/// approval tracking, stuck-loop detection, cross-agent collision detection,
+/// late-event suppression, PID-reuse reconciliation, and trustworthy summaries.
 public actor SessionStore {
     public static let defaultCharacterRoster = ["pip", "moss", "fig", "sunny"]
+    public static let loopAlertThreshold = 3
 
     private struct MutableSession {
         let id: String
@@ -15,6 +17,8 @@ public actor SessionStore {
         var launchId: String
         var workingDirectory: String?
         var projectName: String
+        var gitBranch: String?
+        var gitCheckoutRoot: String?
         var terminal: String?
         var terminalApp: SessionCandidate.TerminalApp?
         var process: SessionCandidate.ProcessIdentity?
@@ -22,9 +26,14 @@ public actor SessionStore {
         var activityState: SessionState
         var activityLabel: String
         var activeTools: Set<String>
+        var editedToolIds: Set<String>
         var activeSubagents: Set<String>
         var pendingRequests: [PendingRequest]
         var editedFilesInTurn: Int
+        var hasEditedInSession: Bool
+        var editedSinceLastVerification: Bool
+        var consecutiveTestFailures: Int
+        var consecutiveBuildFailures: Int
         var lastVerifiedOutcome: VerifiedOutcome?
         var milestones: [SessionMilestone]
         var revision: UInt64
@@ -103,8 +112,21 @@ public actor SessionStore {
         if let cwd = event.workingDirectory, !cwd.isEmpty {
             session.workingDirectory = cwd
             session.projectName = event.projectName ?? SessionCandidate.deriveProjectName(from: cwd) ?? session.projectName
+            if let git = GitContext.resolve(workingDirectory: cwd) {
+                session.gitBranch = event.gitBranch ?? git.branch ?? session.gitBranch
+                session.gitCheckoutRoot = event.gitCheckoutRoot ?? git.checkoutRoot
+            } else if event.gitCheckoutRoot == nil {
+                // Moving out of a git repo clears stale checkout root
+                session.gitCheckoutRoot = cwd
+            }
         } else if let name = event.projectName, !name.isEmpty {
             session.projectName = name
+        }
+        if let branch = event.gitBranch, !branch.isEmpty {
+            session.gitBranch = branch
+        }
+        if let root = event.gitCheckoutRoot, !root.isEmpty {
+            session.gitCheckoutRoot = root
         }
         if let terminal = event.terminal, SessionDiscovery.isValidTerminalPath(terminal) {
             session.terminal = terminal
@@ -124,6 +146,8 @@ public actor SessionStore {
         switch event.kind {
         case .sessionStart, .sessionResume:
             session.connectionState = .connected
+            session.consecutiveTestFailures = 0
+            session.consecutiveBuildFailures = 0
             if session.activityState == .stale {
                 session.activityState = .idle
                 session.activityLabel = "Connected"
@@ -147,6 +171,8 @@ public actor SessionStore {
             }
             if let edited = event.editedFileCount ?? hintEdited, edited > 0 {
                 session.editedFilesInTurn += edited
+                session.hasEditedInSession = true
+                session.editedSinceLastVerification = true
             }
             bumpRevision(&session, milestone: nil, at: event.timestamp)
 
@@ -167,6 +193,11 @@ public actor SessionStore {
             }
             if let edited = event.editedFileCount ?? hintEdited, edited > 0 {
                 session.editedFilesInTurn += edited
+                session.hasEditedInSession = true
+                session.editedSinceLastVerification = true
+                if let toolId = event.toolId {
+                    session.editedToolIds.insert(toolId)
+                }
             }
             bumpRevision(&session, milestone: nil, at: event.timestamp)
 
@@ -174,33 +205,70 @@ public actor SessionStore {
             session.connectionState = .connected
             if let toolId = event.toolId {
                 session.activeTools.remove(toolId)
+                // If this exact tool call had an active approval request (e.g. Claude PermissionRequest -> PostToolUse),
+                // resolve ONLY that matching request while preserving unrelated pending requests.
+                session.pendingRequests.removeAll { $0.id == toolId }
             }
             if let edited = event.editedFileCount, edited > 0 {
-                session.editedFilesInTurn += edited
+                let alreadyCounted = event.toolId.map { session.editedToolIds.contains($0) } ?? false
+                if !alreadyCounted {
+                    session.editedFilesInTurn += edited
+                    session.hasEditedInSession = true
+                    session.editedSinceLastVerification = true
+                    if let toolId = event.toolId {
+                        session.editedToolIds.insert(toolId)
+                    }
+                }
             }
             if let outcome = event.verifiedOutcome {
                 session.lastVerifiedOutcome = outcome
-                if let label = outcome.milestoneLabel {
-                    bumpRevision(&session, milestone: label.capitalizedFirst, at: event.timestamp)
-                } else {
-                    bumpRevision(&session, milestone: nil, at: event.timestamp)
-                }
-                if outcome == .testsPassed && session.activeTools.isEmpty {
-                    // Reserve "Tests passed" strictly for a verified pass result.
-                    session.activityLabel = "Tests passed"
-                } else if outcome == .testsFailed {
+
+                switch outcome {
+                case .testsFailed:
+                    session.consecutiveTestFailures += 1
                     session.activityLabel = "Tests failed"
-                } else if outcome == .buildFailed {
+                    if session.consecutiveTestFailures >= Self.loopAlertThreshold {
+                        bumpRevision(&session, milestone: "Stuck in test loop (\(session.consecutiveTestFailures)x)", at: event.timestamp)
+                    } else {
+                        bumpRevision(&session, milestone: outcome.milestoneLabel?.capitalizedFirst, at: event.timestamp)
+                    }
+
+                case .testsPassed:
+                    session.consecutiveTestFailures = 0
+                    session.editedSinceLastVerification = false
+                    if session.activeTools.isEmpty {
+                        // Reserve "Tests passed" strictly for a verified pass result.
+                        session.activityLabel = "Tests passed"
+                    }
+                    bumpRevision(&session, milestone: outcome.milestoneLabel?.capitalizedFirst, at: event.timestamp)
+
+                case .buildFailed:
+                    session.consecutiveBuildFailures += 1
                     session.activityLabel = "Build failed"
-                } else if outcome == .buildSucceeded && session.activeTools.isEmpty {
-                    session.activityLabel = "Build succeeded"
-                } else if outcome == .cancelled {
+                    if session.consecutiveBuildFailures >= Self.loopAlertThreshold {
+                        bumpRevision(&session, milestone: "Stuck in build loop (\(session.consecutiveBuildFailures)x)", at: event.timestamp)
+                    } else {
+                        bumpRevision(&session, milestone: outcome.milestoneLabel?.capitalizedFirst, at: event.timestamp)
+                    }
+
+                case .buildSucceeded:
+                    session.consecutiveBuildFailures = 0
+                    session.editedSinceLastVerification = false
+                    if session.activeTools.isEmpty {
+                        session.activityLabel = "Build succeeded"
+                    }
+                    bumpRevision(&session, milestone: outcome.milestoneLabel?.capitalizedFirst, at: event.timestamp)
+
+                case .cancelled:
                     session.activityLabel = "Cancelled"
+                    bumpRevision(&session, milestone: outcome.milestoneLabel?.capitalizedFirst, at: event.timestamp)
+
+                case .completed:
+                    bumpRevision(&session, milestone: nil, at: event.timestamp)
                 }
             } else {
                 bumpRevision(&session, milestone: nil, at: event.timestamp)
             }
-            // Note: Finishing a background tool NEVER clears unrelated pendingRequests!
 
         case .approvalRequested:
             session.connectionState = .connected
@@ -226,7 +294,6 @@ public actor SessionStore {
             if let reqId = event.requestId {
                 session.pendingRequests.removeAll { $0.id == reqId }
             } else if !session.pendingRequests.isEmpty {
-                // Only clear oldest unmatched request if no specific requestId was given
                 session.pendingRequests.removeFirst()
             }
             bumpRevision(&session, milestone: nil, at: event.timestamp)
@@ -234,8 +301,11 @@ public actor SessionStore {
         case .turnCompleted:
             session.connectionState = .connected
             session.activeTools.removeAll()
+            session.editedToolIds.removeAll()
+            // Any pending turn approvals were answered before the turn could finish.
+            session.pendingRequests.removeAll()
             session.activityState = .readyForReview
-            if session.lastVerifiedOutcome == .testsPassed {
+            if session.lastVerifiedOutcome == .testsPassed && !session.editedSinceLastVerification {
                 session.activityLabel = "Tests passed"
             } else if session.lastVerifiedOutcome == .testsFailed {
                 session.activityLabel = "Tests failed"
@@ -244,7 +314,8 @@ public actor SessionStore {
             }
             let milestoneText = buildTurnMilestone(
                 editedFiles: session.editedFilesInTurn,
-                outcome: session.lastVerifiedOutcome
+                outcome: session.lastVerifiedOutcome,
+                unverifiedEdits: session.editedSinceLastVerification
             )
             bumpRevision(&session, milestone: milestoneText, at: event.timestamp)
             session.editedFilesInTurn = 0
@@ -326,6 +397,8 @@ public actor SessionStore {
                     session.workingDirectory = cwd
                     session.projectName = candidate.projectName ?? session.projectName
                 }
+                if let branch = candidate.gitBranch { session.gitBranch = branch }
+                if let root = candidate.gitCheckoutRoot { session.gitCheckoutRoot = root }
                 sessionsById[existingKey] = session
                 continue
             }
@@ -342,6 +415,8 @@ public actor SessionStore {
                     session.workingDirectory = cwd
                     session.projectName = candidate.projectName ?? session.projectName
                 }
+                if let branch = candidate.gitBranch, session.gitBranch == nil { session.gitBranch = branch }
+                if let root = candidate.gitCheckoutRoot, session.gitCheckoutRoot == nil { session.gitCheckoutRoot = root }
                 sessionsById[existingKey] = session
                 continue
             }
@@ -361,6 +436,8 @@ public actor SessionStore {
                 launchId: launchKey,
                 workingDirectory: candidate.workingDirectory,
                 projectName: candidate.projectName ?? "Terminal \(URL(fileURLWithPath: candidate.terminal).lastPathComponent)",
+                gitBranch: candidate.gitBranch,
+                gitCheckoutRoot: candidate.gitCheckoutRoot,
                 terminal: candidate.terminal,
                 terminalApp: candidate.terminalApp,
                 process: candidate.process,
@@ -368,9 +445,14 @@ public actor SessionStore {
                 activityState: .idle,
                 activityLabel: "Discovered (waiting for hooks)",
                 activeTools: [],
+                editedToolIds: [],
                 activeSubagents: [],
                 pendingRequests: [],
                 editedFilesInTurn: 0,
+                hasEditedInSession: false,
+                editedSinceLastVerification: false,
+                consecutiveTestFailures: 0,
+                consecutiveBuildFailures: 0,
                 lastVerifiedOutcome: nil,
                 milestones: [],
                 revision: 1,
@@ -402,13 +484,23 @@ public actor SessionStore {
         sessionsById[sessionId] = session
     }
 
-    /// Produces an immutable snapshot for the shelf UI, CLI, or status readers.
+    /// Produces an immutable snapshot for the shelf UI, CLI, or status readers,
+    /// including cross-agent checkout collision detection and stuck-loop escalation.
     public func snapshot(at now: Date = Date()) -> ShelfSnapshot {
-        let snapshots = sessionsById.values.map(makeSnapshot)
+        let collisionsBySession = detectCheckoutCollisions()
+
+        let snapshots = sessionsById.values.map { session in
+            makeSnapshot(session, collisionWarning: collisionsBySession[session.id])
+        }
         let slotOrdered = snapshots.sorted { $0.characterSlot < $1.characterSlot }
         let priorityOrdered = snapshots.sorted { lhs, rhs in
-            if lhs.needsAttention != rhs.needsAttention {
-                return lhs.needsAttention && !rhs.needsAttention
+            let lTier = Self.attentionTier(for: lhs)
+            let rTier = Self.attentionTier(for: rhs)
+            if lTier != rTier {
+                return lTier > rTier
+            }
+            if lhs.pendingRequests.count != rhs.pendingRequests.count {
+                return lhs.pendingRequests.count > rhs.pendingRequests.count
             }
             if lhs.hasUnreadUpdates != rhs.hasUnreadUpdates {
                 return lhs.hasUnreadUpdates && !rhs.hasUnreadUpdates
@@ -421,17 +513,93 @@ public actor SessionStore {
 
         let pendingCount = snapshots.reduce(0) { $0 + $1.pendingRequests.count }
         let unreadCount = snapshots.filter(\.hasUnreadUpdates).count
+        let loopAlertCount = snapshots.filter { $0.loopAlert != nil }.count
+        let collisionCount = snapshots.filter { $0.collisionWarning != nil }.count
 
         return ShelfSnapshot(
             generatedAt: now,
             sessions: slotOrdered,
             listOrder: priorityOrdered,
             pendingApprovalCount: pendingCount,
-            unreadCount: unreadCount
+            unreadCount: unreadCount,
+            loopAlertCount: loopAlertCount,
+            collisionCount: collisionCount
         )
     }
 
     // MARK: - Private Helpers
+
+    /// Explicit priority tier matching `perch next`:
+    /// pending approval (3) -> stuck test/build loop (2) -> checkout collision (1) -> normal (0).
+    private static func attentionTier(for snapshot: SessionSnapshot) -> Int {
+        if !snapshot.pendingRequests.isEmpty { return 3 }
+        if snapshot.loopAlert != nil { return 2 }
+        if snapshot.collisionWarning != nil { return 1 }
+        return 0
+    }
+
+    private func detectCheckoutCollisions() -> [String: CollisionWarning] {
+        var groups: [String: [MutableSession]] = [:]
+        for session in sessionsById.values {
+            guard session.connectionState != .stale else { continue }
+            guard let rawRoot = effectiveCheckoutKey(for: session), !rawRoot.isEmpty else { continue }
+            let normalized = URL(fileURLWithPath: rawRoot, isDirectory: true).standardizedFileURL.path
+            guard normalized != "/" else { continue }
+            groups[normalized, default: []].append(session)
+        }
+
+        var result: [String: CollisionWarning] = [:]
+        for (checkoutRoot, members) in groups where members.count >= 2 {
+            // Trigger collision guard when at least one agent is actively working or has edited files in this shared tree.
+            let anyMutatingOrWorking = members.contains {
+                $0.hasEditedInSession || $0.editedFilesInTurn > 0 || $0.activityState == .working
+            }
+            guard anyMutatingOrWorking else { continue }
+
+            let sortedMembers = members.sorted { $0.characterSlot < $1.characterSlot }
+            let branch = sortedMembers.compactMap(\.gitBranch).first
+            let projectName = sortedMembers.first?.projectName ?? URL(fileURLWithPath: checkoutRoot).lastPathComponent
+
+            for member in sortedMembers {
+                let others = sortedMembers.filter { $0.id != member.id }
+                let otherIds = others.map(\.id)
+                let otherChars = others.map { characterDisplayName($0.characterId) }
+                let sanitizedBranch = (branch ?? "agent").replacingOccurrences(of: "/", with: "-")
+                let recommendation = "git worktree add ../\(projectName)-\(sanitizedBranch)-wt -b \(sanitizedBranch)-wt"
+                result[member.id] = CollisionWarning(
+                    conflictingSessionIds: otherIds,
+                    conflictingCharacters: otherChars,
+                    checkoutRoot: checkoutRoot,
+                    branch: branch,
+                    recommendation: recommendation
+                )
+            }
+        }
+        return result
+    }
+
+    private func effectiveCheckoutKey(for session: MutableSession) -> String? {
+        if let root = session.gitCheckoutRoot, !root.isEmpty {
+            return root
+        }
+        if let cwd = session.workingDirectory, !cwd.isEmpty {
+            if let resolved = GitContext.resolve(workingDirectory: cwd) {
+                return resolved.checkoutRoot
+            }
+            return cwd
+        }
+        return nil
+    }
+
+    private func characterDisplayName(_ id: String) -> String {
+        switch id.lowercased() {
+        case "pip": return "Pip"
+        case "moss": return "Moss"
+        case "fig": return "Fig"
+        case "sunny": return "Sunny"
+        default: return id.capitalizedFirst
+        }
+    }
 
     private func findSessionId(for event: SessionEvent) -> String? {
         if sessionsById[event.launchId] != nil {
@@ -471,6 +639,8 @@ public actor SessionStore {
             fallbackName = event.provider.displayName
         }
 
+        let resolvedGit = GitContext.resolve(workingDirectory: event.workingDirectory)
+
         let session = MutableSession(
             id: key,
             characterSlot: slot,
@@ -480,6 +650,8 @@ public actor SessionStore {
             launchId: event.launchId,
             workingDirectory: event.workingDirectory,
             projectName: fallbackName,
+            gitBranch: event.gitBranch ?? resolvedGit?.branch,
+            gitCheckoutRoot: event.gitCheckoutRoot ?? resolvedGit?.checkoutRoot,
             terminal: event.terminal,
             terminalApp: event.terminalApp,
             process: event.process,
@@ -487,9 +659,14 @@ public actor SessionStore {
             activityState: .idle,
             activityLabel: "Connected",
             activeTools: [],
+            editedToolIds: [],
             activeSubagents: [],
             pendingRequests: [],
             editedFilesInTurn: 0,
+            hasEditedInSession: false,
+            editedSinceLastVerification: false,
+            consecutiveTestFailures: 0,
+            consecutiveBuildFailures: 0,
             lastVerifiedOutcome: nil,
             milestones: [],
             revision: 0,
@@ -500,7 +677,7 @@ public actor SessionStore {
         return key
     }
 
-    private func makeSnapshot(_ session: MutableSession) -> SessionSnapshot {
+    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
         let effectiveState: SessionState
         if session.connectionState == .stale {
             effectiveState = .stale
@@ -510,32 +687,55 @@ public actor SessionStore {
             effectiveState = session.activityState
         }
 
+        let loopAlert: LoopAlert?
+        if session.consecutiveTestFailures >= Self.loopAlertThreshold {
+            loopAlert = .testFailureLoop(count: session.consecutiveTestFailures)
+        } else if session.consecutiveBuildFailures >= Self.loopAlertThreshold {
+            loopAlert = .buildFailureLoop(count: session.consecutiveBuildFailures)
+        } else {
+            loopAlert = nil
+        }
+
         let animation: CharacterAnimationState
         switch effectiveState {
         case .awaitingApproval:
             animation = .alert
-        case .working:
-            animation = .typing
-        case .readyForReview:
-            animation = session.lastVerifiedOutcome == .testsPassed ? .celebrate : .idle
         case .stale:
             animation = .sleeping
+        case .working:
+            animation = (loopAlert != nil || collisionWarning != nil) ? .alert : .typing
+        case .readyForReview:
+            if loopAlert != nil || collisionWarning != nil {
+                animation = .alert
+            } else {
+                animation = (session.lastVerifiedOutcome == .testsPassed && !session.editedSinceLastVerification) ? .celebrate : .idle
+            }
         case .idle:
-            animation = .idle
+            animation = (loopAlert != nil || collisionWarning != nil) ? .alert : .idle
         }
 
-        let digest = buildDigestSummary(for: session, effectiveState: effectiveState)
+        let digest = buildDigestSummary(
+            for: session,
+            effectiveState: effectiveState,
+            loopAlert: loopAlert,
+            collisionWarning: collisionWarning
+        )
+
         let focusAvailable: Bool
-        if let terminal = session.terminal, SessionDiscovery.isValidTerminalPath(terminal) {
-            if let app = session.terminalApp {
+        if let app = session.terminalApp {
+            if app.isIDE {
+                let hasWorkspace = SessionCandidate.deriveProjectName(from: session.workingDirectory).map { $0 != "~" } ?? false
+                focusAvailable = app.supportsVerifiedTabFocus && hasWorkspace
+            } else if let terminal = session.terminal, SessionDiscovery.isValidTerminalPath(terminal) {
                 focusAvailable = app.supportsVerifiedTabFocus
             } else {
-                // Unknown terminal app cannot guarantee verified focus
                 focusAvailable = false
             }
         } else {
             focusAvailable = false
         }
+
+        let maxConsecutiveFailures = max(session.consecutiveTestFailures, session.consecutiveBuildFailures)
 
         return SessionSnapshot(
             id: session.id,
@@ -546,6 +746,8 @@ public actor SessionStore {
             launchId: session.launchId,
             projectName: session.projectName,
             workingDirectory: session.workingDirectory,
+            gitBranch: session.gitBranch,
+            gitCheckoutRoot: session.gitCheckoutRoot,
             terminal: session.terminal,
             terminalApp: session.terminalApp,
             process: session.process,
@@ -560,11 +762,20 @@ public actor SessionStore {
             revision: session.revision,
             lastSeenRevision: session.lastSeenRevision,
             focusAvailable: focusAvailable,
+            consecutiveFailureCount: maxConsecutiveFailures,
+            loopAlert: loopAlert,
+            hasUnverifiedEdits: session.editedSinceLastVerification,
+            collisionWarning: collisionWarning,
             lastUpdatedAt: session.lastUpdatedAt
         )
     }
 
-    private func buildDigestSummary(for session: MutableSession, effectiveState: SessionState) -> String {
+    private func buildDigestSummary(
+        for session: MutableSession,
+        effectiveState: SessionState,
+        loopAlert: LoopAlert?,
+        collisionWarning: CollisionWarning?
+    ) -> String {
         var parts: [String] = []
 
         if session.editedFilesInTurn > 0 {
@@ -573,6 +784,16 @@ public actor SessionStore {
         }
         if let outcome = session.lastVerifiedOutcome, let label = outcome.milestoneLabel {
             parts.append(label)
+        }
+        if effectiveState == .readyForReview && session.editedSinceLastVerification
+            && session.lastVerifiedOutcome != .testsFailed && session.lastVerifiedOutcome != .buildFailed {
+            parts.append("unverified edits")
+        }
+        if let loopAlert {
+            parts.append(loopAlert.summary)
+        }
+        if let collisionWarning {
+            parts.append("collision risk with \(collisionWarning.conflictingCharacters.joined(separator: ", "))")
         }
         if !session.pendingRequests.isEmpty {
             if session.pendingRequests.contains(where: \.needsChecking) {
@@ -592,13 +813,16 @@ public actor SessionStore {
         return parts.joined(separator: " · ")
     }
 
-    private func buildTurnMilestone(editedFiles: Int, outcome: VerifiedOutcome?) -> String {
+    private func buildTurnMilestone(editedFiles: Int, outcome: VerifiedOutcome?, unverifiedEdits: Bool) -> String {
         var parts: [String] = []
         if editedFiles > 0 {
             parts.append(editedFiles == 1 ? "Edited 1 file" : "Edited \(editedFiles) files")
         }
         if let outcome, let label = outcome.milestoneLabel {
             parts.append(label)
+        }
+        if unverifiedEdits && outcome != .testsFailed && outcome != .buildFailed {
+            parts.append("unverified edits")
         }
         if parts.isEmpty {
             return "Ready for review"

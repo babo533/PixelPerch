@@ -45,6 +45,7 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
     public let expectedHookCount: Int
     public let approvalGuidance: String
     public let detail: String
+    public let verifyBeforeStopEnabled: Bool
 
     public init(
         agent: SessionCandidate.Agent,
@@ -54,7 +55,8 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         installedHookCount: Int,
         expectedHookCount: Int,
         approvalGuidance: String,
-        detail: String
+        detail: String,
+        verifyBeforeStopEnabled: Bool = false
     ) {
         self.agent = agent
         self.configPath = configPath
@@ -64,6 +66,7 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         self.expectedHookCount = expectedHookCount
         self.approvalGuidance = approvalGuidance
         self.detail = detail
+        self.verifyBeforeStopEnabled = verifyBeforeStopEnabled
     }
 }
 
@@ -245,10 +248,10 @@ public struct HookConfigManager: Sendable {
         }
     }
 
-    public func connect(_ agent: SessionCandidate.Agent) throws -> AgentConnectionReport {
+    public func connect(_ agent: SessionCandidate.Agent, verifyBeforeStop: Bool? = nil) throws -> AgentConnectionReport {
         switch agent {
         case .claudeCode:
-            try connectClaude()
+            try connectClaude(verifyBeforeStop: verifyBeforeStop)
             let report = inspectClaude()
             guard report.status == .connected else {
                 throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
@@ -264,7 +267,7 @@ public struct HookConfigManager: Sendable {
             return report
 
         case .antigravity:
-            try connectAntigravity()
+            try connectAntigravity(verifyBeforeStop: verifyBeforeStop)
             let report = inspectAntigravity()
             guard report.status == .connected else {
                 throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
@@ -289,9 +292,10 @@ public struct HookConfigManager: Sendable {
 
     // MARK: - Claude Code (~/.claude/settings.json)
 
-    private func claudeHookCommand() -> String {
+    private func claudeHookCommand(verifyBeforeStop: Bool = false) -> String {
         let escaped = shellQuote(helperExecutablePath)
-        return "\(escaped) hook --provider claude-code --marker \(Self.managedMarker)"
+        let gateFlag = verifyBeforeStop ? " --verify-before-stop" : ""
+        return "\(escaped) hook --provider claude-code --marker \(Self.managedMarker)\(gateFlag)"
     }
 
     private func inspectClaude() -> AgentConnectionReport {
@@ -335,12 +339,14 @@ public struct HookConfigManager: Sendable {
                 count += 1
             }
         }
+        let stopGateEnabled = (hooks["Stop"] as? [[String: Any]] ?? []).contains(where: hasVerifyBeforeStopFlagInGroup)
 
         let status: HookConnectionStatus
         let detail: String
         if count == Self.claudeHookEvents.count {
             status = .connected
-            detail = "Connected (\(count)/\(Self.claudeHookEvents.count) Claude Code hooks installed)."
+            let gateSuffix = stopGateEnabled ? ", --verify-before-stop active" : ""
+            detail = "Connected (\(count)/\(Self.claudeHookEvents.count) Claude Code hooks installed\(gateSuffix))."
         } else if count > 0 {
             status = .partiallyConnected
             detail = "Partially connected (\(count)/\(Self.claudeHookEvents.count) hooks present). Run `perch connect claude-code` to repair."
@@ -357,11 +363,12 @@ public struct HookConfigManager: Sendable {
             installedHookCount: count,
             expectedHookCount: Self.claudeHookEvents.count,
             approvalGuidance: guidance,
-            detail: detail
+            detail: detail,
+            verifyBeforeStopEnabled: stopGateEnabled
         )
     }
 
-    private func connectClaude() throws {
+    private func connectClaude(verifyBeforeStop: Bool?) throws {
         let url = configPath(for: .claudeCode)
         let snapshot = try readSnapshotIfExists(url: url)
 
@@ -391,15 +398,8 @@ public struct HookConfigManager: Sendable {
             hooks = [:]
         }
 
-        let managedEntry: [String: Any] = [
-            "matcher": "",
-            "hooks": [
-                [
-                    "type": "command",
-                    "command": claudeHookCommand()
-                ]
-            ]
-        ]
+        let existingStopGate = (hooks["Stop"] as? [[String: Any]] ?? []).contains(where: hasVerifyBeforeStopFlagInGroup)
+        let effectiveStopGate = verifyBeforeStop ?? existingStopGate
 
         for eventName in Self.claudeHookEvents {
             var groups: [[String: Any]]
@@ -411,6 +411,17 @@ public struct HookConfigManager: Sendable {
             } else {
                 groups = []
             }
+
+            let command = claudeHookCommand(verifyBeforeStop: eventName == "Stop" && effectiveStopGate)
+            let managedEntry: [String: Any] = [
+                "matcher": "",
+                "hooks": [
+                    [
+                        "type": "command",
+                        "command": command
+                    ]
+                ]
+            ]
 
             groups.removeAll(where: isManagedClaudeMatcherGroup)
             groups.append(managedEntry)
@@ -426,6 +437,16 @@ public struct HookConfigManager: Sendable {
         finalData.append(0x0A)
 
         try atomicWriteCheckingConcurrentEdit(url: url, data: finalData, original: snapshot)
+    }
+
+    private func hasVerifyBeforeStopFlagInGroup(_ group: [String: Any]) -> Bool {
+        guard let hooks = group["hooks"] as? [[String: Any]] else { return false }
+        return hooks.contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
+    }
+
+    private func hasVerifyBeforeStopFlag(_ hook: [String: Any]) -> Bool {
+        guard let command = hook["command"] as? String else { return false }
+        return command.contains("--verify-before-stop")
     }
 
     private func disconnectClaude() throws {
@@ -925,15 +946,16 @@ public struct HookConfigManager: Sendable {
 
     // MARK: - Antigravity IDE / CLI (~/.gemini/config/hooks.json)
 
-    private func antigravityHookCommand() -> String {
+    private func antigravityHookCommand(verifyBeforeStop: Bool = false) -> String {
         let escaped = shellQuote(helperExecutablePath)
-        return "\(escaped) hook --provider antigravity --marker \(Self.managedMarker)"
+        let gateFlag = verifyBeforeStop ? " --verify-before-stop" : ""
+        return "\(escaped) hook --provider antigravity --marker \(Self.managedMarker)\(gateFlag)"
     }
 
     private func inspectAntigravity() -> AgentConnectionReport {
         let url = configPath(for: .antigravity)
         let detected = isAgentDetected(.antigravity)
-        let guidance = "Antigravity loads user hooks from ~/.gemini/config/hooks.json automatically on the next session or turn; Pixel Perch hooks are strictly read-only and never auto-approve tool calls."
+        let guidance = "Antigravity loads user hooks from ~/.gemini/config/hooks.json automatically on the next session or turn; Pixel Perch hooks are strictly read-only unless --verify-before-stop is enabled."
         guard FileManager.default.fileExists(atPath: url.path) else {
             return AgentConnectionReport(
                 agent: .antigravity,
@@ -989,12 +1011,15 @@ public struct HookConfigManager: Sendable {
                 count += 1
             }
         }
+        let stopGateEnabled = (perchHook["Stop"] as? [[String: Any]] ?? [])
+            .contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
 
         let status: HookConnectionStatus
         let detail: String
         if count == 4 {
             status = .connected
-            detail = "Connected (4/4 Antigravity lifecycle hooks installed in hooks.json)."
+            let gateSuffix = stopGateEnabled ? ", --verify-before-stop active" : ""
+            detail = "Connected (4/4 Antigravity lifecycle hooks installed in hooks.json\(gateSuffix))."
         } else if count > 0 {
             status = .partiallyConnected
             detail = "Partially connected (\(count)/4 Antigravity hooks present). Run `perch connect antigravity` to repair."
@@ -1011,11 +1036,12 @@ public struct HookConfigManager: Sendable {
             installedHookCount: count,
             expectedHookCount: 4,
             approvalGuidance: guidance,
-            detail: detail
+            detail: detail,
+            verifyBeforeStopEnabled: stopGateEnabled
         )
     }
 
-    private func connectAntigravity() throws {
+    private func connectAntigravity(verifyBeforeStop: Bool?) throws {
         let url = configPath(for: .antigravity)
         let snapshot = try readSnapshotIfExists(url: url)
 
@@ -1035,9 +1061,18 @@ public struct HookConfigManager: Sendable {
             root = [:]
         }
 
+        let existingStopGate = ((root["pixel-perch"] as? [String: Any])?["Stop"] as? [[String: Any]] ?? [])
+            .contains { isManagedClaudeHookCommand($0) && hasVerifyBeforeStopFlag($0) }
+        let effectiveStopGate = verifyBeforeStop ?? existingStopGate
+
         let handler: [String: Any] = [
             "type": "command",
-            "command": antigravityHookCommand(),
+            "command": antigravityHookCommand(verifyBeforeStop: false),
+            "timeout": 5
+        ]
+        let stopHandler: [String: Any] = [
+            "type": "command",
+            "command": antigravityHookCommand(verifyBeforeStop: effectiveStopGate),
             "timeout": 5
         ]
         let grouped: [[String: Any]] = [
@@ -1052,7 +1087,7 @@ public struct HookConfigManager: Sendable {
             "SessionStart": [handler],
             "PreToolUse": grouped,
             "PostToolUse": grouped,
-            "Stop": [handler]
+            "Stop": [stopHandler]
         ] as [String: Any]
 
         var finalData = try JSONSerialization.data(

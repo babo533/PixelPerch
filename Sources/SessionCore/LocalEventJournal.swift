@@ -7,10 +7,12 @@ import Glibc
 
 /// Private local JSONL event journal so short-lived hook helpers can deliver events promptly
 /// even when the shelf UI is offline, and state survives app restarts cleanly.
-/// Uses POSIX `O_APPEND` writes for concurrency safety, `0700`/`0600` permissions, and automatic compaction.
+/// Uses POSIX `O_APPEND` writes for concurrency safety, `0700`/`0600` permissions,
+/// sub-second ISO8601 timestamps, and automatic compaction.
 public struct LocalEventJournal: Sendable {
     public let directoryURL: URL
     public let eventsFileURL: URL
+    public let focusCursorsFileURL: URL
     public let maxStoredEvents: Int
 
     public init(
@@ -21,6 +23,7 @@ public struct LocalEventJournal: Sendable {
         let dir = directoryURL ?? Self.defaultDataDirectory(environment: environment)
         self.directoryURL = dir
         self.eventsFileURL = dir.appendingPathComponent("events.jsonl")
+        self.focusCursorsFileURL = dir.appendingPathComponent("focus-cursors.json")
         self.maxStoredEvents = max(100, maxStoredEvents)
     }
 
@@ -49,14 +52,40 @@ public struct LocalEventJournal: Sendable {
         #endif
     }
 
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            try container.encode(fmt.string(from: date))
+        }
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            let str = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = fractional.date(from: str) { return d }
+            let basic = ISO8601DateFormatter()
+            basic.formatOptions = [.withInternetDateTime]
+            if let d = basic.date(from: str) { return d }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO8601 date: \(str)")
+        }
+        return decoder
+    }
+
     /// Appends a single privacy-safe `SessionEvent` using POSIX `O_APPEND` (atomic for parallel hooks)
     /// with private `0700`/`0600` permissions and automatic compaction when the journal grows large.
     public func append(_ event: SessionEvent) throws {
         try ensurePrivateDirectory()
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoder = Self.makeEncoder()
         var lineData = try encoder.encode(event)
         lineData.append(0x0A) // newline
 
@@ -81,7 +110,6 @@ public struct LocalEventJournal: Sendable {
 
         _ = fchmod(fd, mode_t(0o600))
 
-        // Auto-compact if file size suggests we have significantly exceeded `maxStoredEvents`.
         if let attrs = try? FileManager.default.attributesOfItem(atPath: eventsFileURL.path),
            let size = (attrs[.size] as? NSNumber)?.intValue,
            size > maxStoredEvents * 512 {
@@ -94,8 +122,7 @@ public struct LocalEventJournal: Sendable {
         guard let data = try? Data(contentsOf: eventsFileURL), !data.isEmpty else {
             return []
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        let decoder = Self.makeDecoder()
 
         let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
         let bounded = lines.suffix(maxStoredEvents)
@@ -122,15 +149,44 @@ public struct LocalEventJournal: Sendable {
         return applied
     }
 
+    /// Persists a `lastSeenRevision` cursor for a focused session (mode `0600`).
+    public func recordFocusCursor(sessionId: String, revision: UInt64) {
+        try? ensurePrivateDirectory()
+        var map = loadFocusCursors()
+        map[sessionId] = max(map[sessionId] ?? 0, revision)
+        // Bound stored cursors
+        if map.count > 256 {
+            let sortedKeys = map.keys.sorted()
+            for key in sortedKeys.prefix(map.count - 256) {
+                map.removeValue(forKey: key)
+            }
+        }
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        let tempURL = directoryURL.appendingPathComponent(".focus-cursors.tmp.\(UUID().uuidString)")
+        try? data.write(to: tempURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tempURL.path)
+        if FileManager.default.fileExists(atPath: focusCursorsFileURL.path) {
+            if rename(tempURL.path, focusCursorsFileURL.path) != 0 {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        } else {
+            try? FileManager.default.moveItem(at: tempURL, to: focusCursorsFileURL)
+        }
+    }
+
+    public func loadFocusCursors() -> [String: UInt64] {
+        guard let data = try? Data(contentsOf: focusCursorsFileURL),
+              let decoded = try? JSONDecoder().decode([String: UInt64].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
     /// Compacts the journal atomically to at most `maxStoredEvents` entries.
     public func compact() throws {
         let events = loadEvents()
         try ensurePrivateDirectory()
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-
+        let encoder = Self.makeEncoder()
         var payload = Data()
         for event in events.suffix(maxStoredEvents) {
             payload.append(try encoder.encode(event))
@@ -153,6 +209,9 @@ public struct LocalEventJournal: Sendable {
     public func clear() throws {
         if FileManager.default.fileExists(atPath: eventsFileURL.path) {
             try FileManager.default.removeItem(at: eventsFileURL)
+        }
+        if FileManager.default.fileExists(atPath: focusCursorsFileURL.path) {
+            try FileManager.default.removeItem(at: focusCursorsFileURL)
         }
     }
 

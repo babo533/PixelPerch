@@ -11,17 +11,15 @@ let stdoutIsTTY = isatty(STDOUT_FILENO) != 0
 let stdinIsTTY = isatty(STDIN_FILENO) != 0
 
 let args = Array(CommandLine.arguments.dropFirst())
-let stdinData: Data?
-if args.first == "hook" && !stdinIsTTY {
-    stdinData = FileHandle.standardInput.readDataToEndOfFile()
-} else {
-    stdinData = nil
-}
-
 let cli = PerchCLI(isStdoutTTY: stdoutIsTTY)
-let result = await cli.run(arguments: args, stdinData: stdinData) { chunk in
-    FileHandle.standardOutput.write(Data(chunk.utf8))
-}
+let result = await cli.run(
+    arguments: args,
+    stdinData: nil,
+    streamWriter: { chunk in
+        FileHandle.standardOutput.write(Data(chunk.utf8))
+    },
+    stdinProvider: { stdinIsTTY ? nil : FileHandle.standardInput.readDataToEndOfFile() }
+)
 
 if !result.stdout.isEmpty {
     FileHandle.standardOutput.write(Data(result.stdout.utf8))

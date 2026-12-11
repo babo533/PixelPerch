@@ -167,6 +167,44 @@ import Testing
     #expect(count == 1)
 }
 
+@Test func resolvesGitBranchSubdirDetachedHeadAndWorktree() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("perch-git-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    // 1. Standard repo with nested subdir
+    let repoDir = base.appendingPathComponent("main-repo", isDirectory: true)
+    let dotGit = repoDir.appendingPathComponent(".git", isDirectory: true)
+    let subDir = repoDir.appendingPathComponent("Sources/Core", isDirectory: true)
+    try FileManager.default.createDirectory(at: dotGit, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+    try Data("ref: refs/heads/feat/deep-routing\n".utf8).write(to: dotGit.appendingPathComponent("HEAD"))
+
+    let resolvedMain = try #require(GitContext.resolve(workingDirectory: subDir.path))
+    #expect(resolvedMain.checkoutRoot == repoDir.standardizedFileURL.path)
+    #expect(resolvedMain.branch == "feat/deep-routing")
+    #expect(resolvedMain.isWorktree == false)
+
+    // 2. Detached HEAD -> 7-char short SHA
+    try Data("0123456789abcdef0123456789abcdef01234567\n".utf8).write(to: dotGit.appendingPathComponent("HEAD"))
+    let detached = try #require(GitContext.resolve(workingDirectory: repoDir.path))
+    #expect(detached.branch == "0123456")
+
+    // 3. Separate git worktree using a `.git` gitdir pointer file
+    let worktreeGitDir = dotGit.appendingPathComponent("worktrees/wt-codex", isDirectory: true)
+    try FileManager.default.createDirectory(at: worktreeGitDir, withIntermediateDirectories: true)
+    try Data("ref: refs/heads/codex/review\n".utf8).write(to: worktreeGitDir.appendingPathComponent("HEAD"))
+
+    let worktreeDir = base.appendingPathComponent("main-repo-wt", isDirectory: true)
+    try FileManager.default.createDirectory(at: worktreeDir, withIntermediateDirectories: true)
+    try Data("gitdir: \(worktreeGitDir.path)\n".utf8).write(to: worktreeDir.appendingPathComponent(".git"))
+
+    let wt = try #require(GitContext.resolve(workingDirectory: worktreeDir.path))
+    #expect(wt.checkoutRoot == worktreeDir.standardizedFileURL.path)
+    #expect(wt.checkoutRoot != resolvedMain.checkoutRoot)
+    #expect(wt.branch == "codex/review")
+    #expect(wt.isWorktree == true)
+}
+
 private func process(
     _ pid: Int32,
     start: UInt64 = 100,

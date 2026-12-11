@@ -19,12 +19,12 @@ Record architectural decisions that affect future work in [ARCHITECTURE.md](ARCH
 
 | Module | Responsibility |
 | --- | --- |
-| `SessionDiscovery` | Read-only local process discovery (macOS `Darwin` & Linux `/proc`), interactive filtering, and terminal/IDE host detection |
-| `SessionCore` | Single-writer `SessionStore` actor, deduplication, late-event & PID-reuse guards, trustworthy summaries, and `0600`/`0700` `LocalEventJournal` |
-| `AgentAdapters` | Allowlist-only payload translators (`ClaudeCodeAdapter`, `CodexAdapter`, `AntigravityAdapter`) and safe atomic `HookConfigManager` |
-| `FocusAdapters` | Verified tab/window focus routing (`AppleTerminalFocusAdapter`, `ITerm2FocusAdapter`, `EditorFocusAdapter`) that never guesses |
+| `SessionDiscovery` | Read-only local process discovery (macOS `Darwin` & Linux `/proc`), interactive filtering, `GitContext` branch/worktree detection, and terminal/IDE host detection |
+| `SessionCore` | Single-writer `SessionStore` actor, deduplication, late-event & PID-reuse guards, loop/collision alerts, `WorkflowInsights`, `HandoffBuilder`, focus-cursor tracking, and `0600`/`0700` `LocalEventJournal` |
+| `AgentAdapters` | Allowlist-only payload translators (`ClaudeCodeAdapter`, `CodexAdapter`, `AntigravityAdapter`) and safe atomic `HookConfigManager` (including opt-in `--verify-before-stop`) |
+| `FocusAdapters` | Verified tab/pane/window focus routing (`AppleTerminalFocusAdapter`, `ITerm2FocusAdapter`, `TmuxFocusAdapter`, `KittyFocusAdapter`, `WezTermFocusAdapter`, `EditorFocusAdapter`) that never guesses |
 | `ArtPacks` | Manifest validation, path-traversal & sprite-bounds safety, and built-in 8-bit character fallback |
-| `PerchCLI` / `Perch` / `PerchDiscover` | Human-friendly & `--json` CLI commands (`discover`, `status`, `connect`, `disconnect`, `doctor`, `focus`, `packs`, `demo`, `privacy`, `hook`) |
+| `PerchCLI` / `Perch` / `PerchDiscover` | Human-friendly & `--json` CLI commands (`discover`, `status`, `next`, `insights`, `handoff`, `focus`, `connect`, `disconnect`, `doctor`, `packs`, `demo`, `privacy`, `hook`) |
 | `PixelPerchApp` | macOS 14+ quiet menu bar + non-activating floating perch panel (`#if os(macOS)`) |
 
 ## Verification Checkpoints

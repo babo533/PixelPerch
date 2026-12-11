@@ -1,4 +1,5 @@
 import AgentAdapters
+import FocusAdapters
 import Foundation
 import PerchCLI
 import SessionCore
@@ -114,4 +115,248 @@ private struct FixedProcessProvider: ProcessProvider {
     #expect(badDoctor.exitCode == 1)
     #expect(badDoctor.stdout.contains("Action needed"))
 }
+
+@Test func cliSupportsNextInsightsHandoffAndVerifyBeforeStopGate() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-w2-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: LocalEventJournal(directoryURL: dataDir),
+        environment: env
+    )
+
+    // 1. Empty insights + empty next never fail or emit NaN
+    let emptyInsights = await cli.run(arguments: ["insights", "--json"])
+    #expect(emptyInsights.exitCode == 0)
+    #expect(!emptyInsights.stdout.contains("nan"))
+    let emptyNext = await cli.run(arguments: ["next", "--dry-run"])
+    #expect(emptyNext.exitCode == 0)
+    #expect(emptyNext.stdout.contains("All sessions are quiet"))
+
+    // 2. Passive Antigravity edit + Stop (NO --verify-before-stop) returns `{}`
+    let agyEdit = Data(#"{"hookEventName":"PreToolUse","conversationId":"c-gate","cwd":"/tmp/shop","toolCall":{"id":"e1","name":"replace_file_content"}}"#.utf8)
+    let editRes = await cli.run(arguments: ["hook", "--provider", "antigravity"], stdinData: agyEdit)
+    #expect(editRes.stdout == "{}\n")
+
+    let agyStop = Data(#"{"hookEventName":"Stop","conversationId":"c-gate","cwd":"/tmp/shop","terminationReason":"NO_TOOL_CALL"}"#.utf8)
+    let passiveStop = await cli.run(arguments: ["hook", "--provider", "antigravity"], stdinData: agyStop)
+    #expect(passiveStop.stdout == "{}\n")
+
+    // 3. Opt-in --verify-before-stop blocks/continues when edits occurred since last test pass
+    let gatedStop = await cli.run(arguments: ["hook", "--provider", "antigravity", "--verify-before-stop"], stdinData: agyStop)
+    #expect(gatedStop.exitCode == 0)
+    #expect(gatedStop.stdout.contains("\"decision\" : \"continue\""))
+
+    // 4. Anti-loop guard: continuationActive: true MUST allow stopping!
+    let agyStopRetry = Data(#"{"hookEventName":"Stop","conversationId":"c-gate","cwd":"/tmp/shop","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}"#.utf8)
+    let allowedRetry = await cli.run(arguments: ["hook", "--provider", "antigravity", "--verify-before-stop"], stdinData: agyStopRetry)
+    #expect(allowedRetry.stdout == "{}\n")
+
+    // 5. Claude Code approval + next --dry-run priority + handoff + insights
+    let claudeReq = Data(#"{"hook_event_name":"PermissionRequest","session_id":"s-prio","cwd":"/tmp/api","request_id":"req-1","tool_name":"Bash"}"#.utf8)
+    _ = await cli.run(arguments: ["hook", "--provider", "claude-code"], stdinData: claudeReq)
+
+    let nextDry = await cli.run(arguments: ["next", "--dry-run", "--json"])
+    #expect(nextDry.exitCode == 0)
+    #expect(nextDry.stdout.contains("\"hasTarget\" : true"))
+    #expect(nextDry.stdout.contains("api"))
+
+    let handoff = await cli.run(arguments: ["handoff", "shop", "--to", "codex"])
+    #expect(handoff.exitCode == 0)
+    #expect(handoff.stdout.contains("## Handoff: shop"))
+    #expect(handoff.stdout.contains("cd /tmp/shop && codex"))
+
+    let insights = await cli.run(arguments: ["insights"])
+    #expect(insights.exitCode == 0)
+    #expect(insights.stdout.contains("Pixel Perch Workflow Insights"))
+    #expect(insights.stdout.hasSuffix("\n"))
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+}
+
+private struct MockFocusAdapter: FocusAdapter {
+    let supportedApps: Set<SessionCandidate.TerminalApp> = [.tmux, .appleTerminal]
+    let focusedCount: LockedFlag? = nil
+
+    func focus(target: FocusTarget) -> FocusOutcome {
+        .focused(destination: target.terminal ?? "mock")
+    }
+}
+
+@Test func hookSkipsStdinProviderForHelpPayloadAndPositionalArgAndAssignsFallbackEventIds() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-stdin-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        environment: env
+    )
+
+    let invokedForHelp = LockedFlag()
+    let helpRes = await cli.run(arguments: ["hook", "--help"], stdinProvider: { invokedForHelp.set(); return Data("{}".utf8) })
+    #expect(helpRes.exitCode == 0)
+    #expect(!invokedForHelp.value)
+
+    let invokedForPayload = LockedFlag()
+    let payloadRes = await cli.run(
+        arguments: ["hook", "--provider", "claude-code", "--payload", #"{"hook_event_name":"PostToolUse","session_id":"s-rapid","tool_name":"Bash","tool_response":{"exit_code":1},"command":"swift test"}"#],
+        stdinProvider: { invokedForPayload.set(); return Data("{}".utf8) }
+    )
+    #expect(payloadRes.exitCode == 0)
+    #expect(!invokedForPayload.value)
+
+    let invokedForPositional = LockedFlag()
+    let posRes = await cli.run(
+        arguments: ["hook", "--provider", "codex", #"{"type":"agent-turn-complete","thread-id":"cx-rapid","cwd":"/tmp/app"}"#],
+        stdinProvider: { invokedForPositional.set(); return Data("{}".utf8) }
+    )
+    #expect(posRes.exitCode == 0)
+    #expect(!invokedForPositional.value)
+
+    // Payload omitting event_id gets unique UUID fallback so journal events don't collapse
+    let loaded = journal.loadEvents()
+    #expect(loaded.count == 2)
+    #expect(loaded.allSatisfy { $0.eventId != nil })
+    #expect(Set(loaded.compactMap(\.eventId)).count == 2)
+}
+
+@Test func cliConnectTogglesVerifyBeforeStopAndNextAdvancesFocusCursorsAcrossInvocations() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-next-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    try FileManager.default.createDirectory(at: tempHome.appendingPathComponent(".claude", isDirectory: true), withIntermediateDirectories: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+
+    let proc1 = LocalProcess(
+        identity: .init(pid: 5101, startSeconds: 100, startMicroseconds: 0),
+        executablePath: "/usr/local/bin/claude",
+        terminal: "/dev/ttys001",
+        workingDirectory: "/tmp/proj1",
+        terminalApp: .tmux
+    )
+    let proc2 = LocalProcess(
+        identity: .init(pid: 5102, startSeconds: 101, startMicroseconds: 0),
+        executablePath: "/usr/local/bin/codex",
+        terminal: "/dev/ttys002",
+        workingDirectory: "/tmp/proj2",
+        terminalApp: .tmux
+    )
+    let discovery = SessionDiscovery(provider: FixedProcessProvider(processes: [proc1, proc2]))
+    let coordinator = FocusCoordinator(discovery: discovery, adapters: [MockFocusAdapter()])
+
+    let cli = PerchCLI(
+        processProvider: FixedProcessProvider(processes: [proc1, proc2]),
+        discovery: discovery,
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        focusCoordinator: coordinator,
+        environment: env
+    )
+
+    // 1. connect --verify-before-stop, reconnect preservation, and --no-verify-before-stop
+    let enableRes = await cli.run(arguments: ["connect", "claude-code", "--verify-before-stop"])
+    #expect(enableRes.exitCode == 0)
+    #expect(enableRes.stdout.contains("verify-before-stop quality gate enabled"))
+
+    let doctorEnabled = await cli.run(arguments: ["doctor"])
+    #expect(doctorEnabled.stdout.contains("verify-before-stop"))
+
+    let disableRes = await cli.run(arguments: ["connect", "claude-code", "--no-verify-before-stop"])
+    #expect(disableRes.exitCode == 0)
+    #expect(!disableRes.stdout.contains("verify-before-stop quality gate enabled"))
+
+    // 2. Two sessions both reach readyForReview with unread updates
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+    try journal.append(SessionEvent(
+        eventId: "n1", provider: .claudeCode, sessionId: "s1", launchId: "l1",
+        kind: .sessionStart, timestamp: t0, process: proc1.identity,
+        terminal: "/dev/ttys001", terminalApp: .tmux, workingDirectory: "/tmp/proj1"
+    ))
+    try journal.append(SessionEvent(
+        eventId: "n2", provider: .claudeCode, sessionId: "s1", launchId: "l1",
+        kind: .turnCompleted, timestamp: t0.addingTimeInterval(2), process: proc1.identity,
+        terminal: "/dev/ttys001", terminalApp: .tmux, workingDirectory: "/tmp/proj1"
+    ))
+    try journal.append(SessionEvent(
+        eventId: "n3", provider: .codex, sessionId: "s2", launchId: "l2",
+        kind: .sessionStart, timestamp: t0.addingTimeInterval(1), process: proc2.identity,
+        terminal: "/dev/ttys002", terminalApp: .tmux, workingDirectory: "/tmp/proj2"
+    ))
+    try journal.append(SessionEvent(
+        eventId: "n4", provider: .codex, sessionId: "s2", launchId: "l2",
+        kind: .turnCompleted, timestamp: t0.addingTimeInterval(3), process: proc2.identity,
+        terminal: "/dev/ttys002", terminalApp: .tmux, workingDirectory: "/tmp/proj2"
+    ))
+
+    let firstNext = await cli.run(arguments: ["next", "--json"])
+    #expect(firstNext.exitCode == 0)
+    #expect(firstNext.stdout.contains("\"projectName\" : \"proj2\"")) // newer lastUpdatedAt first
+
+    let secondNext = await cli.run(arguments: ["next", "--json"])
+    #expect(secondNext.exitCode == 0)
+    #expect(secondNext.stdout.contains("\"projectName\" : \"proj1\"")) // advances to unread session 2!
+
+    let thirdNext = await cli.run(arguments: ["next", "--json"])
+    #expect(thirdNext.exitCode == 0)
+    #expect(thirdNext.stdout.contains("\"hasTarget\" : false")) // both seen -> quiet!
+
+    // 3. privacy --json and insights singular grammar
+    let privacyJSON = await cli.run(arguments: ["privacy", "--json"])
+    #expect(privacyJSON.exitCode == 0)
+    #expect(privacyJSON.stdout.contains("\"localOnly\" : true"))
+    let badPrivacy = await cli.run(arguments: ["privacy", "--bogus"])
+    #expect(badPrivacy.exitCode == 2)
+
+    let singleJournalDir = tempHome.appendingPathComponent("single-insights", isDirectory: true)
+    let singleJournal = LocalEventJournal(directoryURL: singleJournalDir)
+    try singleJournal.append(SessionEvent(
+        eventId: "si-1", provider: .claudeCode, sessionId: "si", launchId: "lsi",
+        kind: .toolFinished, timestamp: t0, workingDirectory: "/tmp/one", toolId: "st", verifiedOutcome: .testsPassed
+    ))
+    try singleJournal.append(SessionEvent(
+        eventId: "si-2", provider: .claudeCode, sessionId: "si", launchId: "lsi",
+        kind: .approvalRequested, timestamp: t0.addingTimeInterval(1), requestId: "sr"
+    ))
+    try singleJournal.append(SessionEvent(
+        eventId: "si-3", provider: .claudeCode, sessionId: "si", launchId: "lsi",
+        kind: .turnCompleted, timestamp: t0.addingTimeInterval(2)
+    ))
+    let singleCLI = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: singleJournal,
+        environment: env
+    )
+    let singleInsights = await singleCLI.run(arguments: ["insights"])
+    #expect(singleInsights.exitCode == 0)
+    #expect(singleInsights.stdout.contains("1 session, 1 turn, 1 test pass, 1 approval"))
+    #expect(singleInsights.stdout.contains("1 turn, 1 approval, 0 loops"))
+}
+
+
 

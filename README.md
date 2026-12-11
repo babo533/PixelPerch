@@ -6,7 +6,8 @@ Each 8-bit character on your perch represents a live interactive session across 
 
 - **Zero per-session setup:** Open your usual terminal or IDE and run `claude`, `codex`, or `agy` as usual. Live interactive sessions appear automatically—including npm/nvm/Volta/Bun installs and prerelease builds—while one-shot scripts (`claude -p`, `codex exec`) and background daemons stay off the perch.
 - **Quiet by design:** Never steals keyboard focus, never pops open over your editor, respects Reduce Motion, and keeps a bounded footprint.
-- **Verified jump-to-tab / IDE focus:** Matches Apple Terminal and iTerm2 tabs by verified live TTY + PID start time, and matches Antigravity IDE, Cursor, VS Code, and Windsurf windows by verified workspace—never guessing when a tab closed or a PID was reused.
+- **Verified jump-to-tab / IDE focus:** Matches Apple Terminal, iTerm2, tmux panes (`switch-client` + socket discovery), kitty windows, and WezTerm panes by verified live TTY/PID, and matches Antigravity IDE, Cursor, VS Code, and Windsurf windows by verified workspace—never guessing when a tab closed or a PID was reused.
+- **Workflow guardrails (not just cosmetics):** Detects shared git checkout collisions across agents (with copyable `git worktree add` commands), escalates repeated test/build thrash loops (`3x+`), tracks unverified edits with an opt-in `--verify-before-stop` gate, prioritizes your attention queue (`perch next`), and summarizes local friction (`perch insights`) and cross-agent handoffs (`perch handoff`).
 - **100% local & privacy-first:** No accounts, no cloud sync, no telemetry, no network calls. Prompts, raw shell commands, tool outputs, and transcripts are **never stored**—only allowlisted activity summaries kept in user-private `0700`/`0600` storage.
 
 ---
@@ -27,7 +28,7 @@ swift run perch doctor
 # macOS menu bar app:
 ./scripts/install.sh --app
 
-# 4. Safely connect detected local agents (preserves existing hooks, comments, and permissions)
+# 4. Safely connect detected local agents (add --verify-before-stop to nudge verification before stopping)
 perch connect
 
 # 5. Watch live sessions in your terminal (or launch ~/Applications/PixelPerch.app on macOS)
@@ -41,8 +42,8 @@ perch status --watch
 | Category | Supported Today | Notes |
 | --- | --- | --- |
 | **Coding Agents** | **Claude Code**, **Codex CLI**, **Antigravity (IDE & CLI)** | Native binaries, `~/.local/share/claude/versions/*` (including prerelease semver), Homebrew, Cargo, npm/pnpm/nvm/Volta/Bun wrappers |
-| **Verified Focus Hosts** | **Apple Terminal**, **iTerm2**, **Antigravity IDE**, **Cursor**, **VS Code**, **Windsurf** | Refuses to switch if closed, ambiguous, or PID/TTY reused |
-| **Discovery-Only Terminals** | Ghostty, Warp, kitty, Alacritty, WezTerm, Zed, tmux, screen | Tracked accurately; clearly labeled `focus: unavailable` |
+| **Verified Focus Hosts** | **Apple Terminal**, **iTerm2**, **tmux**, **kitty**, **WezTerm**, **Antigravity IDE**, **Cursor**, **VS Code**, **Windsurf** | Refuses to switch if closed, ambiguous, or PID/TTY reused. `tmux` auto-discovers user sockets (or set `PIXEL_PERCH_TMUX_SOCKET`) and runs cross-session `switch-client`. |
+| **Discovery-Only Terminals** | Ghostty, Warp, Alacritty, Zed, screen | Tracked accurately; clearly labeled `focus: unavailable` |
 
 ---
 
@@ -51,14 +52,17 @@ perch status --watch
 | Command | What It Does |
 | --- | --- |
 | `perch demo` | Offline preview showing 3 concurrent sessions (Claude Code, Codex CLI, Antigravity IDE) |
-| `perch doctor [--json]` | Inspects detected agents, hook status, storage permissions, and art packs |
-| `perch connect [agent \| all]` | Safely installs user-scope hooks for detected agents (or an explicit target) |
+| `perch doctor [--json]` | Inspects detected agents, hook status, quality gates, storage permissions, and art packs |
+| `perch connect [agent \| all]` | Safely installs user-scope hooks (`--verify-before-stop` enables the opt-in Stop verification gate; `--no-verify-before-stop` disables it) |
 | `perch disconnect [agent \| all]` | Surgically removes **only** Pixel Perch entries, preserving unrelated hooks & settings |
-| `perch discover [--json] [--explain] [--watch]` | Read-only live process discovery (`--explain` shows why processes matched or were skipped) |
-| `perch status [--json] [--watch]` | Live shelf snapshot combining discovery and privacy-safe hook milestones |
-| `perch focus <id \| tty \| project>` | Switches to a verified tab or IDE window without guessing |
+| `perch discover [--json] [--explain] [--watch]` | Read-only live process discovery with git branch/worktree context (`--explain` shows why processes matched or were skipped) |
+| `perch status [--json] [--watch]` | Live shelf snapshot combining discovery, pending approvals, loop alerts, and collision warnings |
+| `perch next [--dry-run] [--json]` | Jumps to the highest-priority session needing you (approval -> thrash loop -> collision -> unread review) and tracks focus cursors |
+| `perch insights [--days N] [--json]` | Analyzes local approval wait times, thrash loops, and unverified edit rates without leaving your machine |
+| `perch handoff <id \| tty \| project> [--to agent]` | Builds a privacy-safe handoff brief with branch, milestones, diff stat, and resume command |
+| `perch focus <id \| tty \| project>` | Switches to a verified tab, tmux pane, or IDE window without guessing |
 | `perch packs list \| validate <dir>` | Lists bundled art packs or validates a community 8-bit sprite pack |
-| `perch privacy` | Prints Pixel Perch's auditable local-first privacy contract |
+| `perch privacy [--json]` | Prints Pixel Perch's auditable local-first privacy contract |
 
 The standalone read-only probe `perch-discover` remains available for scripting (`perch-discover --json`, `perch-discover --human`, `perch-discover --explain`, `perch-discover --watch`).
 
