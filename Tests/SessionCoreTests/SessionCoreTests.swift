@@ -537,5 +537,59 @@ import Testing
     #expect(ordered.map(\.launchId) == ["l-app", "l-loop", "l-col2", "l-col"])
 }
 
+@Test func tracksStateElapsedDurationSessionLabelsAndChangedFilesSummary() async throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("perch-ux-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+    // 1. State transition elapsed timers & 0600 custom label persistence
+    let journal = LocalEventJournal(directoryURL: tempDir.appendingPathComponent("data", isDirectory: true))
+    journal.recordSessionLabel(sessionId: "l-ux", label: "  Stripe rounding fix  ")
+    let labels = journal.loadSessionLabels()
+    #expect(labels["l-ux"] == "Stripe rounding fix")
+    let attrs = try FileManager.default.attributesOfItem(atPath: journal.sessionLabelsFileURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect((perms & 0o777) == 0o600)
+
+    let store = SessionStore()
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+    await store.apply(SessionEvent(
+        eventId: "u1", provider: .claudeCode, sessionId: "s-ux", launchId: "l-ux",
+        kind: .sessionStart, timestamp: t0, workingDirectory: tempDir.path
+    ))
+    await store.apply(SessionEvent(
+        eventId: "u2", provider: .claudeCode, sessionId: "s-ux", launchId: "l-ux",
+        kind: .approvalRequested, timestamp: t0.addingTimeInterval(30),
+        requestId: "r-ux", requestLabel: "Allow migration?"
+    ))
+    await store.setCustomLabel(sessionId: "l-ux", label: labels["l-ux"])
+
+    let snap = try #require(await store.snapshot(at: t0.addingTimeInterval(270)).sessions.first)
+    #expect(snap.customLabel == "Stripe rounding fix")
+    #expect(snap.stateEnteredAt == t0.addingTimeInterval(30))
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(44)) == "14s")
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(270)) == "4m")
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(4350)) == "1h 12m")
+
+    // Clearing label removes it cleanly
+    journal.recordSessionLabel(sessionId: "l-ux", label: nil)
+    #expect(journal.loadSessionLabels()["l-ux"] == nil)
+
+    // 2. Real git changed-files preview (privacy-safe basenames only)
+    let repoDir = tempDir.appendingPathComponent("repo", isDirectory: true)
+    try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+    let initProc = Process()
+    initProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    initProc.arguments = ["git", "init", "-q", repoDir.path]
+    try initProc.run()
+    initProc.waitUntilExit()
+
+    try Data("a".utf8).write(to: repoDir.appendingPathComponent("Auth.swift"))
+    try Data("b".utf8).write(to: repoDir.appendingPathComponent("Tests.swift"))
+    let summary = SystemGitInspector().shortChangedFilesSummary(directory: repoDir.path)
+    #expect(summary == "2 changed: Auth.swift, Tests.swift")
+}
+
+
 
 

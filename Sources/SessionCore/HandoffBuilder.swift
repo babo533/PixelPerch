@@ -84,6 +84,28 @@ public struct SystemGitInspector: GitDiffInspecting {
         return (status, diff)
     }
 
+    /// Returns a compact, privacy-safe summary of modified/untracked filenames in `directory`
+    /// (e.g., `"2 changed: Auth.swift, Tests.swift"`), storing zero code or prompt content.
+    public func shortChangedFilesSummary(directory: String) -> String? {
+        guard GitContext.resolve(workingDirectory: directory) != nil else { return nil }
+        let lines = runGit(in: directory, args: ["status", "--porcelain"])
+        guard !lines.isEmpty else { return nil }
+
+        let basenames: [String] = lines.compactMap { raw in
+            let trimmed = raw.count > 3 ? String(raw.dropFirst(3)).trimmingCharacters(in: .whitespaces) : raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            // Handle renames (`old -> new`) cleanly
+            let target = trimmed.components(separatedBy: " -> ").last ?? trimmed
+            let cleaned = target.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let name = URL(fileURLWithPath: cleaned).lastPathComponent
+            return name.isEmpty ? nil : name
+        }
+        guard !basenames.isEmpty else { return nil }
+        let preview = basenames.prefix(3).joined(separator: ", ")
+        let overflow = basenames.count > 3 ? " +\(basenames.count - 3)" : ""
+        return "\(basenames.count) changed: \(preview)\(overflow)"
+    }
+
     private func runGit(in directory: String, args: [String]) -> [String] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")

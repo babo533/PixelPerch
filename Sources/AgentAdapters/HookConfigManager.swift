@@ -46,6 +46,8 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
     public let approvalGuidance: String
     public let detail: String
     public let verifyBeforeStopEnabled: Bool
+    public let hasExistingNotifyConflict: Bool
+    public let chainedExistingNotify: Bool
 
     public init(
         agent: SessionCandidate.Agent,
@@ -56,7 +58,9 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         expectedHookCount: Int,
         approvalGuidance: String,
         detail: String,
-        verifyBeforeStopEnabled: Bool = false
+        verifyBeforeStopEnabled: Bool = false,
+        hasExistingNotifyConflict: Bool = false,
+        chainedExistingNotify: Bool = false
     ) {
         self.agent = agent
         self.configPath = configPath
@@ -67,6 +71,8 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         self.approvalGuidance = approvalGuidance
         self.detail = detail
         self.verifyBeforeStopEnabled = verifyBeforeStopEnabled
+        self.hasExistingNotifyConflict = hasExistingNotifyConflict
+        self.chainedExistingNotify = chainedExistingNotify
     }
 }
 
@@ -118,14 +124,17 @@ public struct HookConfigManager: Sendable {
     ) -> String {
         let fm = FileManager.default
         if let arg0 = arguments.first, !arg0.isEmpty {
-            let basename = URL(fileURLWithPath: arg0).lastPathComponent
-            if basename == "perch" {
-                let candidate = arg0.hasPrefix("/")
-                    ? URL(fileURLWithPath: arg0).standardizedFileURL.path
-                    : URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(arg0).standardizedFileURL.path
-                if fm.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
+            let resolvedArg0 = arg0.hasPrefix("/")
+                ? URL(fileURLWithPath: arg0).standardizedFileURL
+                : URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(arg0).standardizedFileURL
+            let basename = resolvedArg0.lastPathComponent
+            if basename == "perch", fm.isExecutableFile(atPath: resolvedArg0.path) {
+                return resolvedArg0.path
+            }
+            // When launched from PixelPerch.app/Contents/MacOS/PixelPerchApp, prefer the bundled `perch` helper!
+            let siblingPerch = resolvedArg0.deletingLastPathComponent().appendingPathComponent("perch").path
+            if fm.isExecutableFile(atPath: siblingPerch) {
+                return siblingPerch
             }
         }
         if let pathEnv = environment["PATH"] {
@@ -142,7 +151,9 @@ public struct HookConfigManager: Sendable {
         let commonPaths = [
             URL(fileURLWithPath: homePath).appendingPathComponent(".local/bin/perch").path,
             "/opt/homebrew/bin/perch",
-            "/usr/local/bin/perch"
+            "/usr/local/bin/perch",
+            "/Applications/PixelPerch.app/Contents/MacOS/perch",
+            URL(fileURLWithPath: homePath).appendingPathComponent("Applications/PixelPerch.app/Contents/MacOS/perch").path
         ]
         for candidate in commonPaths where fm.isExecutableFile(atPath: candidate) {
             return candidate
@@ -248,7 +259,11 @@ public struct HookConfigManager: Sendable {
         }
     }
 
-    public func connect(_ agent: SessionCandidate.Agent, verifyBeforeStop: Bool? = nil) throws -> AgentConnectionReport {
+    public func connect(
+        _ agent: SessionCandidate.Agent,
+        verifyBeforeStop: Bool? = nil,
+        chainExistingNotify: Bool = false
+    ) throws -> AgentConnectionReport {
         switch agent {
         case .claudeCode:
             try connectClaude(verifyBeforeStop: verifyBeforeStop)
@@ -259,7 +274,7 @@ public struct HookConfigManager: Sendable {
             return report
 
         case .codex:
-            try connectCodex()
+            try connectCodex(chainExistingNotify: chainExistingNotify)
             let report = inspectCodex()
             guard report.status == .connected else {
                 throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
@@ -588,6 +603,7 @@ public struct HookConfigManager: Sendable {
         }
 
         if hasBegin && hasEnd && hasMarker {
+            let isChained = text.contains("chained-notify")
             return AgentConnectionReport(
                 agent: .codex,
                 configPath: url.path,
@@ -596,7 +612,10 @@ public struct HookConfigManager: Sendable {
                 installedHookCount: 1,
                 expectedHookCount: 1,
                 approvalGuidance: guidance,
-                detail: "Connected (Codex notify hook installed; review in `/hooks`)."
+                detail: isChained
+                    ? "Connected (chained with your existing Codex notify hook; review in `/hooks`)."
+                    : "Connected (Codex notify hook installed; review in `/hooks`).",
+                chainedExistingNotify: isChained
             )
         }
 
@@ -609,7 +628,8 @@ public struct HookConfigManager: Sendable {
                 installedHookCount: 0,
                 expectedHookCount: 1,
                 approvalGuidance: guidance,
-                detail: "Not connected (existing custom `notify` hook detected in config.toml; Pixel Perch will not overwrite it)."
+                detail: "Not connected (existing custom `notify` hook detected; run `perch connect codex --chain` to preserve and chain it safely).",
+                hasExistingNotifyConflict: true
             )
         }
 
@@ -625,7 +645,49 @@ public struct HookConfigManager: Sendable {
         )
     }
 
-    private func connectCodex() throws {
+    private struct CodexNotifyBackup: Codable {
+        let originalRawAssignment: String
+        let originalCommand: [String]
+    }
+
+    private var dataDirectoryURL: URL {
+        if let override = environment["PIXEL_PERCH_DATA_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        #if os(macOS)
+        return homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("PixelPerch", isDirectory: true)
+        #else
+        return homeDirectory
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("share", isDirectory: true)
+            .appendingPathComponent("pixel-perch", isDirectory: true)
+        #endif
+    }
+
+    private var codexChainScriptURL: URL {
+        dataDirectoryURL.appendingPathComponent("codex-notify-chain.sh")
+    }
+
+    private var codexNotifyBackupURL: URL {
+        dataDirectoryURL.appendingPathComponent("codex-notify-original.json")
+    }
+
+    private func codexChainedBlock(wrapperPath: String) -> String {
+        let escapedPath = wrapperPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return """
+        \(Self.codexBeginMarker)
+        # \(Self.managedMarker) chained-notify (original notify restored automatically on `perch disconnect codex`)
+        notify = ["\(escapedPath)"]
+        \(Self.codexEndMarker)
+        """
+    }
+
+    private func connectCodex(chainExistingNotify: Bool) throws {
         let url = configPath(for: .codex)
         let snapshot = try readSnapshotIfExists(url: url)
 
@@ -642,13 +704,58 @@ public struct HookConfigManager: Sendable {
             existingText = ""
         }
 
-        // Prevent duplicate root `notify` key corruption!
-        if hasUnmanagedRootKey("notify", in: existingText) {
-            throw HookConfigError.conflictingSetting(
-                path: url.path,
-                key: "notify",
-                guidance: "TOML only allows one root `notify` key. Keep your existing hook by forwarding its payload to `\(helperExecutablePath) hook --provider codex`, or remove the existing `notify` line and re-run `perch connect codex`."
+        // Preserve existing chained wrapper across idempotent reconnects!
+        if existingText.contains("chained-notify"),
+           let backupData = try? Data(contentsOf: codexNotifyBackupURL),
+           let backup = try? JSONDecoder().decode(CodexNotifyBackup.self, from: backupData),
+           !backup.originalCommand.isEmpty {
+            try writeCodexChainScript(originalCommand: backup.originalCommand)
+            let updatedText = try upsertCodexBlock(in: existingText, block: codexChainedBlock(wrapperPath: codexChainScriptURL.path), path: url.path)
+            if let postErr = validateTOML(updatedText) {
+                throw HookConfigError.verificationFailed(path: url.path, reason: "generated TOML failed validation (\(postErr))")
+            }
+            try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+            return
+        }
+
+        // Prevent duplicate root `notify` key corruption — or safely chain when opted in!
+        if let existingNotify = extractUnmanagedRootNotify(in: existingText) {
+            guard chainExistingNotify else {
+                throw HookConfigError.conflictingSetting(
+                    path: url.path,
+                    key: "notify",
+                    guidance: "TOML only allows one root `notify` key. Run `perch connect codex --chain` to preserve your existing hook automatically (reversible via `perch disconnect codex`), or forward its payload to `\(helperExecutablePath) hook --provider codex`."
+                )
+            }
+            guard !existingNotify.commandArgs.isEmpty else {
+                throw HookConfigError.conflictingSetting(
+                    path: url.path,
+                    key: "notify",
+                    guidance: "Existing `notify` setting in config.toml is not a standard TOML string array and could not be chained automatically."
+                )
+            }
+
+            try ensurePrivateDataDirectory()
+            let backup = CodexNotifyBackup(
+                originalRawAssignment: existingNotify.rawText,
+                originalCommand: existingNotify.commandArgs
             )
+            let backupBytes = try JSONEncoder().encode(backup)
+            try backupBytes.write(to: codexNotifyBackupURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: codexNotifyBackupURL.path)
+
+            try writeCodexChainScript(originalCommand: existingNotify.commandArgs)
+
+            var lines = existingText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let block = codexChainedBlock(wrapperPath: codexChainScriptURL.path)
+            lines.replaceSubrange(existingNotify.lineRange, with: [block])
+            let updatedText = lines.joined(separator: "\n")
+            let normalized = updatedText.hasSuffix("\n") ? updatedText : updatedText + "\n"
+            if let postErr = validateTOML(normalized) {
+                throw HookConfigError.verificationFailed(path: url.path, reason: "generated chained TOML failed validation (\(postErr))")
+            }
+            try atomicWriteCheckingConcurrentEdit(url: url, data: Data(normalized.utf8), original: snapshot)
+            return
         }
 
         let updatedText = try upsertCodexBlock(in: existingText, block: codexManagedBlock(), path: url.path)
@@ -670,9 +777,207 @@ public struct HookConfigManager: Sendable {
             throw HookConfigError.malformedConfig(path: url.path, reason: err)
         }
 
-        let updatedText = try removeCodexBlock(from: existingText, path: url.path)
+        let wasChained = existingText.contains("chained-notify")
+        let restoredOriginal: String?
+        if wasChained,
+           let backupData = try? Data(contentsOf: codexNotifyBackupURL),
+           let backup = try? JSONDecoder().decode(CodexNotifyBackup.self, from: backupData) {
+            restoredOriginal = backup.originalRawAssignment
+        } else {
+            restoredOriginal = nil
+        }
+
+        let updatedText: String
+        if let restoredOriginal,
+           let beginRange = existingText.range(of: Self.codexBeginMarker),
+           let endRange = existingText.range(of: Self.codexEndMarker),
+           beginRange.lowerBound <= endRange.lowerBound {
+            var replaced = existingText
+            replaced.replaceSubrange(beginRange.lowerBound..<endRange.upperBound, with: restoredOriginal)
+            updatedText = replaced.hasSuffix("\n") ? replaced : replaced + "\n"
+        } else {
+            updatedText = try removeCodexBlock(from: existingText, path: url.path)
+        }
+
         guard updatedText != existingText else { return }
+        if let postErr = validateTOML(updatedText) {
+            throw HookConfigError.verificationFailed(path: url.path, reason: "restored TOML failed validation (\(postErr))")
+        }
         try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+
+        if wasChained {
+            try? FileManager.default.removeItem(at: codexChainScriptURL)
+            try? FileManager.default.removeItem(at: codexNotifyBackupURL)
+        }
+    }
+
+    private func ensurePrivateDataDirectory() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dataDirectoryURL.path) {
+            try fm.createDirectory(
+                at: dataDirectoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+            )
+        } else {
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: dataDirectoryURL.path)
+        }
+    }
+
+    private func writeCodexChainScript(originalCommand: [String]) throws {
+        try ensurePrivateDataDirectory()
+        let quotedOriginal = originalCommand.map(Self.shellQuote).joined(separator: " ")
+        let quotedHelper = Self.shellQuote(helperExecutablePath)
+        let script = """
+        #!/usr/bin/env bash
+        # pixel-perch-codex-chain-v1
+        # Preserves your existing Codex notify hook while forwarding allowlisted metadata to Pixel Perch.
+        status=0
+        \(quotedOriginal) "$@" || status=$?
+        \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) "$@" >/dev/null 2>&1 || true
+        exit "$status"
+        """
+        try Data(script.utf8).write(to: codexChainScriptURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: codexChainScriptURL.path)
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func extractUnmanagedRootNotify(in text: String) -> (lineRange: Range<Int>, rawText: String, commandArgs: [String])? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var insideManagedBlock = false
+        var insideRootTable = true
+        var bracketDepth = 0
+
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed == Self.codexBeginMarker {
+                insideManagedBlock = true
+                idx += 1
+                continue
+            }
+            if trimmed == Self.codexEndMarker {
+                insideManagedBlock = false
+                idx += 1
+                continue
+            }
+            if insideManagedBlock || trimmed.isEmpty || trimmed.hasPrefix("#") {
+                idx += 1
+                continue
+            }
+            if bracketDepth == 0 && trimmed.hasPrefix("[") {
+                insideRootTable = false
+                idx += 1
+                continue
+            }
+
+            if insideRootTable && bracketDepth == 0, let eqIdx = trimmed.firstIndex(of: "=") {
+                let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+                if key == "notify" || key == "\"notify\"" || key == "'notify'" {
+                    let startIdx = idx
+                    var endIdx = idx
+                    var depth = netBracketDelta(in: trimmed)
+                    while depth > 0 && endIdx + 1 < lines.count {
+                        endIdx += 1
+                        depth = max(0, depth + netBracketDelta(in: lines[endIdx]))
+                    }
+                    let slice = lines[startIdx...endIdx]
+                    let rawText = slice.joined(separator: "\n")
+                    let rhs: String
+                    if let fullEq = rawText.firstIndex(of: "=") {
+                        rhs = String(rawText[rawText.index(after: fullEq)...])
+                    } else {
+                        rhs = ""
+                    }
+                    let parsedArgs = Self.parseTOMLStringArray(rhs) ?? []
+                    return (lineRange: startIdx..<(endIdx + 1), rawText: rawText, commandArgs: parsedArgs)
+                }
+            }
+            bracketDepth = max(0, bracketDepth + netBracketDelta(in: trimmed))
+            idx += 1
+        }
+        return nil
+    }
+
+    /// Parses a TOML array of single- or double-quoted strings (`["cmd", '--flag', "arg"]`).
+    private static func parseTOMLStringArray(_ raw: String) -> [String]? {
+        guard let openBracket = raw.firstIndex(of: "["),
+              let closeBracket = raw.lastIndex(of: "]"),
+              openBracket < closeBracket
+        else { return nil }
+
+        let inner = raw[raw.index(after: openBracket)..<closeBracket]
+        var items: [String] = []
+        var i = inner.startIndex
+        while i < inner.endIndex {
+            let ch = inner[i]
+            if ch.isWhitespace || ch == "," {
+                i = inner.index(after: i)
+                continue
+            }
+            if ch == "#" {
+                while i < inner.endIndex && inner[i] != "\n" {
+                    i = inner.index(after: i)
+                }
+                continue
+            }
+            if ch == "\"" {
+                i = inner.index(after: i)
+                var value = ""
+                var closed = false
+                while i < inner.endIndex {
+                    let c = inner[i]
+                    if c == "\\" {
+                        let next = inner.index(after: i)
+                        guard next < inner.endIndex else { return nil }
+                        let esc = inner[next]
+                        switch esc {
+                        case "n": value.append("\n")
+                        case "t": value.append("\t")
+                        case "r": value.append("\r")
+                        case "\"": value.append("\"")
+                        case "\\": value.append("\\")
+                        default: value.append(esc)
+                        }
+                        i = inner.index(after: next)
+                        continue
+                    }
+                    if c == "\"" {
+                        closed = true
+                        i = inner.index(after: i)
+                        break
+                    }
+                    value.append(c)
+                    i = inner.index(after: i)
+                }
+                guard closed else { return nil }
+                items.append(value)
+                continue
+            }
+            if ch == "'" {
+                i = inner.index(after: i)
+                var value = ""
+                var closed = false
+                while i < inner.endIndex {
+                    let c = inner[i]
+                    if c == "'" {
+                        closed = true
+                        i = inner.index(after: i)
+                        break
+                    }
+                    value.append(c)
+                    i = inner.index(after: i)
+                }
+                guard closed else { return nil }
+                items.append(value)
+                continue
+            }
+            return nil
+        }
+        return items
     }
 
     private func hasUnmanagedRootKey(_ targetKey: String, in text: String) -> Bool {

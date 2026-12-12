@@ -109,6 +109,8 @@ public struct PerchCLI: Sendable {
             return runInsights(args: Array(args.dropFirst()), useColor: useColor)
         case "handoff":
             return await runHandoff(args: Array(args.dropFirst()))
+        case "label":
+            return await runLabel(args: Array(args.dropFirst()))
         case "hook":
             return await runHook(args: Array(args.dropFirst()), stdinData: stdinData, stdinProvider: stdinProvider)
         case "focus":
@@ -277,6 +279,7 @@ public struct PerchCLI: Sendable {
     private func runConnect(args: [String], useColor: Bool) -> CLIResult {
         var jsonOutput = false
         var verifyBeforeStop: Bool?
+        var chainExistingNotify = false
         var targets: [SessionCandidate.Agent] = []
         var explicitSelection = false
 
@@ -285,9 +288,10 @@ public struct PerchCLI: Sendable {
             case "--json": jsonOutput = true
             case "--verify-before-stop": verifyBeforeStop = true
             case "--no-verify-before-stop": verifyBeforeStop = false
+            case "--chain": chainExistingNotify = true
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch connect [claude-code | codex | antigravity | all] [--verify-before-stop | --no-verify-before-stop] [--json]
+                Usage: perch connect [claude-code | codex | antigravity | all] [--verify-before-stop | --no-verify-before-stop] [--chain] [--json]
 
                 Install user-scope Pixel Perch hooks safely without overwriting your existing
                 hooks, preferences, comments, or file permissions.
@@ -296,6 +300,8 @@ public struct PerchCLI: Sendable {
                   --verify-before-stop     Enable opt-in Stop gate on Claude Code & Antigravity to nudge
                                            verification when files were edited since last passing check
                   --no-verify-before-stop  Disable the Stop quality gate when updating hooks
+                  --chain                  Preserve and wrap an existing Codex `notify` hook automatically
+                                           (restored cleanly on `perch disconnect codex`)
                   --json                   Machine-readable JSON output
 
                 When called without arguments, connects only agents detected on your system.
@@ -349,7 +355,11 @@ public struct PerchCLI: Sendable {
 
         for agent in targets {
             do {
-                let report = try configManager.connect(agent, verifyBeforeStop: verifyBeforeStop)
+                let report = try configManager.connect(
+                    agent,
+                    verifyBeforeStop: verifyBeforeStop,
+                    chainExistingNotify: chainExistingNotify
+                )
                 reports.append(report)
             } catch {
                 errors.append("\(agent.displayName): \(error.localizedDescription)")
@@ -375,6 +385,9 @@ public struct PerchCLI: Sendable {
             out.append("  Config: \(report.configPath)")
             if report.verifyBeforeStopEnabled {
                 out.append("  Gate:   verify-before-stop quality gate enabled")
+            }
+            if report.chainedExistingNotify {
+                out.append("  Chain:  existing Codex notify preserved (auto-restored on disconnect)")
             }
             out.append("  Note:   \(report.approvalGuidance)")
         }
@@ -820,6 +833,9 @@ public struct PerchCLI: Sendable {
         for (sessionId, revision) in journal.loadFocusCursors() {
             await store.markFocused(sessionId: sessionId, displayedRevision: revision)
         }
+        for (sessionId, label) in journal.loadSessionLabels() {
+            await store.setCustomLabel(sessionId: sessionId, label: label)
+        }
         return await store.snapshot()
     }
 
@@ -855,13 +871,16 @@ public struct PerchCLI: Sendable {
         lines.append(style("Pixel Perch — \(snapshot.sessions.count) live session\(snapshot.sessions.count == 1 ? "" : "s")\(alertBadge)", bold: true, color: useColor))
         lines.append("")
 
+        let now = Date()
         for s in snapshot.listOrder {
             let marker = s.needsAttention ? "[!]" : (s.hasUnreadUpdates ? "[•]" : "[ ]")
             let host = s.terminalApp?.displayName ?? "Terminal"
             let tty = s.terminal.map { " · \($0)" } ?? ""
             let branch = s.gitBranch.map { " @\($0)" } ?? ""
-            lines.append("  \(marker) [\(s.characterId)] \(s.projectName)\(branch) (\(s.provider.displayName)) — \(s.digestSummary)")
-            lines.append("      \(host)\(tty) · state=\(s.state.rawValue) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
+            let pinned = s.customLabel.map { " · \"\($0)\"" } ?? ""
+            let elapsed = s.elapsedDurationString(at: now)
+            lines.append("  \(marker) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
+            lines.append("      \(host)\(tty) · state=\(s.state.rawValue) (\(elapsed)) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
             if let collision = s.collisionWarning {
                 lines.append("      ⚠ Collision guard: isolate with `\(collision.recommendation)`")
             }
@@ -1377,6 +1396,84 @@ public struct PerchCLI: Sendable {
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
+    // MARK: - label
+
+    private struct LabelResultJSON: Codable, Sendable {
+        let sessionId: String
+        let character: String
+        let projectName: String
+        let customLabel: String?
+    }
+
+    private func runLabel(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var clearLabel = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "--clear": clearLabel = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage:
+                  perch label <session-id | tty | project | character> <short task label> [--json]
+                  perch label <session-id | tty | project | character> --clear [--json]
+
+                Pin or clear a local-only task note (max 60 chars, stored mode 0600) so you can
+                tell parallel sessions in the same repo apart at a glance without storing prompts.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch label: unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+
+        guard let query = positional.first, !query.isEmpty else {
+            return CLIResult(exitCode: 2, stderr: "perch label: provide a session ID, TTY, project name, or character name.\n")
+        }
+
+        let labelText: String?
+        if clearLabel {
+            labelText = nil
+        } else {
+            let joined = positional.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !joined.isEmpty else {
+                return CLIResult(exitCode: 2, stderr: "perch label: provide a task label or pass --clear.\n")
+            }
+            labelText = String(joined.prefix(60))
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let matches = matchingSessions(for: query, in: snapshot.sessions)
+        guard !matches.isEmpty else {
+            return CLIResult(exitCode: 1, stderr: "perch label: no live session matched '\(query)'.\n")
+        }
+        guard matches.count == 1 else {
+            return CLIResult(exitCode: 1, stderr: "perch label: \(matches.count) live sessions matched '\(query)'. Pass a specific session ID or TTY path.\n")
+        }
+
+        let target = matches[0]
+        journal.recordSessionLabel(sessionId: target.id, label: labelText)
+
+        if jsonOutput {
+            let payload = LabelResultJSON(
+                sessionId: target.id,
+                character: target.characterId,
+                projectName: target.projectName,
+                customLabel: labelText
+            )
+            return CLIResult(exitCode: 0, stdout: encodeJSON(payload) + "\n")
+        }
+        if let labelText {
+            return CLIResult(exitCode: 0, stdout: "Pinned label \"\(labelText)\" on [\(target.characterId)] \(target.projectName).\n")
+        }
+        return CLIResult(exitCode: 0, stdout: "Cleared label on [\(target.characterId)] \(target.projectName).\n")
+    }
+
     // MARK: - Formatting & Copy
 
     private func helpText() -> String {
@@ -1387,13 +1484,14 @@ public struct PerchCLI: Sendable {
 
         Commands:
           discover    Scan live Claude Code, Codex CLI, and Antigravity sessions
-          status      Show active sessions, pending approvals, loop alerts, and collisions
+          status      Show active sessions, timers, pending approvals, loop alerts, and collisions
           next        Jump directly to the highest-priority session needing you
+          label       Pin or clear a local 3-word task note on a live session
           insights    Analyze local approval wait times, thrash loops, and verification rates
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)
-          connect     Safely install user-scope hooks for detected agents
-          disconnect  Surgically remove only Pixel Perch hooks
+          connect     Safely install user-scope hooks (--verify-before-stop, --chain for Codex)
+          disconnect  Surgically remove only Pixel Perch hooks (restores chained Codex notify)
           doctor      Check hook health, discovery, focus support, and privacy setup
           packs       List bundled packs or validate a custom 8-bit art pack
           demo        Preview Pixel Perch offline with simulated sessions

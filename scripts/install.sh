@@ -62,6 +62,8 @@ if [ "$BUILD_APP" -eq 1 ]; then
   APP_DIR="$HOME/Applications/PixelPerch.app"
   mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
   install -m 0755 "$BIN_DIR/PixelPerchApp" "$APP_DIR/Contents/MacOS/PixelPerchApp"
+  install -m 0755 "$BIN_DIR/perch" "$APP_DIR/Contents/MacOS/perch"
+  install -m 0755 "$BIN_DIR/perch-discover" "$APP_DIR/Contents/MacOS/perch-discover"
   cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

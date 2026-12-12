@@ -13,6 +13,7 @@ public struct LocalEventJournal: Sendable {
     public let directoryURL: URL
     public let eventsFileURL: URL
     public let focusCursorsFileURL: URL
+    public let sessionLabelsFileURL: URL
     public let maxStoredEvents: Int
 
     public init(
@@ -24,6 +25,7 @@ public struct LocalEventJournal: Sendable {
         self.directoryURL = dir
         self.eventsFileURL = dir.appendingPathComponent("events.jsonl")
         self.focusCursorsFileURL = dir.appendingPathComponent("focus-cursors.json")
+        self.sessionLabelsFileURL = dir.appendingPathComponent("session-labels.json")
         self.maxStoredEvents = max(100, maxStoredEvents)
     }
 
@@ -181,6 +183,43 @@ public struct LocalEventJournal: Sendable {
         return decoded
     }
 
+    /// Persists an optional user-pinned local task label (max 60 chars, mode `0600`) for a session.
+    /// Passing `nil` or whitespace clears the label cleanly.
+    public func recordSessionLabel(sessionId: String, label: String?) {
+        try? ensurePrivateDirectory()
+        var map = loadSessionLabels()
+        let cleaned = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleaned.isEmpty {
+            map.removeValue(forKey: sessionId)
+        } else {
+            map[sessionId] = String(cleaned.prefix(60))
+        }
+        if map.count > 256 {
+            let sortedKeys = map.keys.sorted()
+            for key in sortedKeys.prefix(map.count - 256) {
+                map.removeValue(forKey: key)
+            }
+        }
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        let tempURL = directoryURL.appendingPathComponent(".session-labels.tmp.\(UUID().uuidString)")
+        try? data.write(to: tempURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tempURL.path)
+        if FileManager.default.fileExists(atPath: sessionLabelsFileURL.path) {
+            if rename(tempURL.path, sessionLabelsFileURL.path) != 0 {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        } else {
+            try? FileManager.default.moveItem(at: tempURL, to: sessionLabelsFileURL)
+        }
+    }
+
+    public func loadSessionLabels() -> [String: String] {
+        guard let data = try? Data(contentsOf: sessionLabelsFileURL),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
     /// Compacts the journal atomically to at most `maxStoredEvents` entries.
     public func compact() throws {
         let events = loadEvents()
@@ -202,7 +241,7 @@ public struct LocalEventJournal: Sendable {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         } else {
-            try FileManager.default.moveItem(at: tempURL, to: eventsFileURL)
+            try? FileManager.default.moveItem(at: tempURL, to: eventsFileURL)
         }
     }
 
@@ -212,6 +251,9 @@ public struct LocalEventJournal: Sendable {
         }
         if FileManager.default.fileExists(atPath: focusCursorsFileURL.path) {
             try FileManager.default.removeItem(at: focusCursorsFileURL)
+        }
+        if FileManager.default.fileExists(atPath: sessionLabelsFileURL.path) {
+            try FileManager.default.removeItem(at: sessionLabelsFileURL)
         }
     }
 
