@@ -334,4 +334,78 @@ import Testing
     #expect(aDisabled.verifyBeforeStopEnabled == false)
 }
 
+@Test func codexChainExistingNotifyExecutesBothCommandsAndRestoresOriginalOnDisconnect() throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-chain-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+    let origLog = tempHome.appendingPathComponent("orig.log")
+    let perchLog = tempHome.appendingPathComponent("perch.log")
+
+    let origScript = tempHome.appendingPathComponent("orig-notify.sh")
+    try Data("#!/usr/bin/env bash\necho \"ORIG:$1\" >> '\(origLog.path)'\n".utf8).write(to: origScript)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: origScript.path)
+
+    let fakePerch = tempHome.appendingPathComponent("fake-perch.sh")
+    try Data("#!/usr/bin/env bash\necho \"PERCH:$*\" >> '\(perchLog.path)'\n".utf8).write(to: fakePerch)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: fakePerch.path)
+
+    let codexURL = codexDir.appendingPathComponent("config.toml")
+    let originalConfig = """
+    # User Codex settings
+    model = "o3"
+    notify = ["\(origScript.path)"]
+
+    [mcp_servers.github]
+    command = "gh"
+    """
+    try Data(originalConfig.utf8).write(to: codexURL)
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path]
+    let manager = HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: fakePerch.path)
+
+    // Inspect flags conflict before chaining
+    let preInspect = manager.inspect(.codex)
+    #expect(preInspect.status == .notConnected)
+    #expect(preInspect.hasExistingNotifyConflict == true)
+
+    // Connect with chainExistingNotify: true wraps existing command cleanly
+    let chained = try manager.connect(.codex, chainExistingNotify: true)
+    #expect(chained.status == .connected)
+    #expect(chained.chainedExistingNotify == true)
+
+    // Executing the generated wrapper forwards payload to BOTH original command AND fake perch
+    let wrapperURL = dataDir.appendingPathComponent("codex-notify-chain.sh")
+    let proc = Process()
+    proc.executableURL = wrapperURL
+    proc.arguments = [#"{"type":"agent-turn-complete","thread-id":"t-chain"}"#]
+    try proc.run()
+    proc.waitUntilExit()
+    #expect(proc.terminationStatus == 0)
+
+    let origOut = try String(contentsOf: origLog, encoding: .utf8)
+    let perchOut = try String(contentsOf: perchLog, encoding: .utf8)
+    #expect(origOut.contains("ORIG:{\"type\":\"agent-turn-complete\""))
+    #expect(perchOut.contains("PERCH:hook --provider codex --marker pixel-perch-hook"))
+    #expect(perchOut.contains("t-chain"))
+
+    // Idempotent reconnect preserves the chained wrapper
+    let reconnected = try manager.connect(.codex)
+    #expect(reconnected.status == .connected)
+    #expect(reconnected.chainedExistingNotify == true)
+
+    // Disconnect restores the EXACT original `notify = [...]` line and cleans up wrapper/backup
+    let afterDisconnect = try manager.disconnect(.codex)
+    #expect(afterDisconnect.status == .notConnected)
+    #expect(afterDisconnect.hasExistingNotifyConflict == true)
+    let restoredText = try String(contentsOf: codexURL, encoding: .utf8)
+    #expect(restoredText.contains("notify = [\"\(origScript.path)\"]"))
+    #expect(!restoredText.contains("pixel-perch-hook"))
+    #expect(!FileManager.default.fileExists(atPath: wrapperURL.path))
+}
+
+
 

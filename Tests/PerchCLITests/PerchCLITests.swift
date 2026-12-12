@@ -358,5 +358,56 @@ private struct MockFocusAdapter: FocusAdapter {
     #expect(singleInsights.stdout.contains("1 turn, 1 approval, 0 loops"))
 }
 
+@Test func cliSupportsCodexNotifyChainingAndSessionLabeling() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-cli-ux-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    let codexURL = codexDir.appendingPathComponent("config.toml")
+    try Data("model = \"o3\"\nnotify = [\"/usr/bin/true\"]\n".utf8).write(to: codexURL)
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        environment: env
+    )
+
+    // 1. Default connect refuses safely, --chain connects and preserves original
+    let refused = await cli.run(arguments: ["connect", "codex"])
+    #expect(refused.exitCode == 1)
+    #expect(refused.stderr.contains("--chain"))
+
+    let chained = await cli.run(arguments: ["connect", "codex", "--chain"])
+    #expect(chained.exitCode == 0)
+    #expect(chained.stdout.contains("existing Codex notify preserved"))
+
+    let disconnected = await cli.run(arguments: ["disconnect", "codex"])
+    #expect(disconnected.exitCode == 0)
+    #expect(try String(contentsOf: codexURL, encoding: .utf8).contains("notify = [\"/usr/bin/true\"]"))
+
+    // 2. Pin and clear a local session label
+    let startPayload = Data(#"{"hook_event_name":"SessionStart","session_id":"s-lbl","cwd":"/tmp/checkout"}"#.utf8)
+    _ = await cli.run(arguments: ["hook", "--provider", "claude-code"], stdinData: startPayload)
+
+    let pinRes = await cli.run(arguments: ["label", "checkout", "Stripe", "rounding", "fix"])
+    #expect(pinRes.exitCode == 0)
+    #expect(pinRes.stdout.contains("Stripe rounding fix"))
+
+    let statusWithLabel = await cli.run(arguments: ["status"])
+    #expect(statusWithLabel.exitCode == 0)
+    #expect(statusWithLabel.stdout.contains("\"Stripe rounding fix\""))
+    #expect(statusWithLabel.stdout.contains("state=idle ("))
+
+    let clearRes = await cli.run(arguments: ["label", "checkout", "--clear"])
+    #expect(clearRes.exitCode == 0)
+    let statusCleared = await cli.run(arguments: ["status"])
+    #expect(!statusCleared.stdout.contains("Stripe rounding fix"))
+}
+
+
 
 

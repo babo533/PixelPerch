@@ -38,6 +38,8 @@ public actor SessionStore {
         var milestones: [SessionMilestone]
         var revision: UInt64
         var lastSeenRevision: UInt64
+        var customLabel: String?
+        var stateEnteredAt: Date
         var lastUpdatedAt: Date
     }
 
@@ -108,6 +110,9 @@ public actor SessionStore {
             return false
         }
 
+        let previousEffectiveState = effectiveState(for: session)
+        let wasDiscoveredOnly = session.connectionState == .discoveredOnly
+
         // Refresh metadata when newly provided
         if let cwd = event.workingDirectory, !cwd.isEmpty {
             session.workingDirectory = cwd
@@ -116,8 +121,11 @@ public actor SessionStore {
                 session.gitBranch = event.gitBranch ?? git.branch ?? session.gitBranch
                 session.gitCheckoutRoot = event.gitCheckoutRoot ?? git.checkoutRoot
             } else if event.gitCheckoutRoot == nil {
-                // Moving out of a git repo clears stale checkout root
-                session.gitCheckoutRoot = cwd
+                // Moving out of a git repo clears stale checkout root and branch
+                session.gitCheckoutRoot = nil
+                if event.gitBranch == nil {
+                    session.gitBranch = nil
+                }
             }
         } else if let name = event.projectName, !name.isEmpty {
             session.projectName = name
@@ -151,7 +159,7 @@ public actor SessionStore {
             if session.activityState == .stale {
                 session.activityState = .idle
                 session.activityLabel = "Connected"
-            } else if session.activityLabel == "Discovered (waiting for hooks)" || session.activityLabel.isEmpty {
+            } else if wasDiscoveredOnly || session.activityLabel.isEmpty {
                 session.activityState = .idle
                 session.activityLabel = "Connected"
             }
@@ -357,6 +365,11 @@ public actor SessionStore {
             break
         }
 
+        let newEffectiveState = effectiveState(for: session)
+        if newEffectiveState != previousEffectiveState || (wasDiscoveredOnly && session.connectionState == .connected) {
+            session.stateEnteredAt = event.timestamp
+        }
+
         sessionsById[sessionKey] = session
         return true
     }
@@ -396,9 +409,12 @@ public actor SessionStore {
                 if let cwd = candidate.workingDirectory {
                     session.workingDirectory = cwd
                     session.projectName = candidate.projectName ?? session.projectName
+                    session.gitBranch = candidate.gitBranch
+                    session.gitCheckoutRoot = candidate.gitCheckoutRoot
+                } else {
+                    if let branch = candidate.gitBranch { session.gitBranch = branch }
+                    if let root = candidate.gitCheckoutRoot { session.gitCheckoutRoot = root }
                 }
-                if let branch = candidate.gitBranch { session.gitBranch = branch }
-                if let root = candidate.gitCheckoutRoot { session.gitCheckoutRoot = root }
                 sessionsById[existingKey] = session
                 continue
             }
@@ -443,7 +459,7 @@ public actor SessionStore {
                 process: candidate.process,
                 connectionState: .discoveredOnly,
                 activityState: .idle,
-                activityLabel: "Discovered (waiting for hooks)",
+                activityLabel: "Live — restart session once for hook updates",
                 activeTools: [],
                 editedToolIds: [],
                 activeSubagents: [],
@@ -457,6 +473,8 @@ public actor SessionStore {
                 milestones: [],
                 revision: 1,
                 lastSeenRevision: 1,
+                customLabel: nil,
+                stateEnteredAt: now,
                 lastUpdatedAt: now
             )
             sessionsById[launchKey] = session
@@ -470,6 +488,7 @@ public actor SessionStore {
             session.connectionState = .stale
             session.activityState = .stale
             session.activityLabel = "Stale — disconnected"
+            session.stateEnteredAt = now
             session.lastUpdatedAt = max(session.lastUpdatedAt, now)
             bumpRevision(&session, milestone: "Disconnected", at: now)
             sessionsById[key] = session
@@ -482,6 +501,22 @@ public actor SessionStore {
         guard var session = sessionsById[sessionId] else { return }
         session.lastSeenRevision = max(session.lastSeenRevision, min(displayedRevision, session.revision))
         sessionsById[sessionId] = session
+    }
+
+    /// Sets or clears a user-pinned local task label for a live session.
+    public func setCustomLabel(sessionId: String, label: String?) {
+        let cleaned = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = (cleaned?.isEmpty == false) ? String(cleaned!.prefix(60)) : nil
+        if var session = sessionsById[sessionId] {
+            session.customLabel = finalLabel
+            sessionsById[sessionId] = session
+            return
+        }
+        if let key = sessionsById.first(where: { $0.value.launchId == sessionId || $0.value.sessionId == sessionId })?.key,
+           var session = sessionsById[key] {
+            session.customLabel = finalLabel
+            sessionsById[key] = session
+        }
     }
 
     /// Produces an immutable snapshot for the shelf UI, CLI, or status readers,
@@ -671,21 +706,26 @@ public actor SessionStore {
             milestones: [],
             revision: 0,
             lastSeenRevision: 0,
+            customLabel: nil,
+            stateEnteredAt: event.timestamp,
             lastUpdatedAt: event.timestamp
         )
         sessionsById[key] = session
         return key
     }
 
-    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
-        let effectiveState: SessionState
+    private func effectiveState(for session: MutableSession) -> SessionState {
         if session.connectionState == .stale {
-            effectiveState = .stale
-        } else if !session.pendingRequests.isEmpty {
-            effectiveState = .awaitingApproval
-        } else {
-            effectiveState = session.activityState
+            return .stale
         }
+        if !session.pendingRequests.isEmpty {
+            return .awaitingApproval
+        }
+        return session.activityState
+    }
+
+    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
+        let effectiveState = effectiveState(for: session)
 
         let loopAlert: LoopAlert?
         if session.consecutiveTestFailures >= Self.loopAlertThreshold {
@@ -766,6 +806,8 @@ public actor SessionStore {
             loopAlert: loopAlert,
             hasUnverifiedEdits: session.editedSinceLastVerification,
             collisionWarning: collisionWarning,
+            customLabel: session.customLabel,
+            stateEnteredAt: session.stateEnteredAt,
             lastUpdatedAt: session.lastUpdatedAt
         )
     }

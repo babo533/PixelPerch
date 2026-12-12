@@ -307,6 +307,8 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
     public let loopAlert: LoopAlert?
     public let hasUnverifiedEdits: Bool
     public let collisionWarning: CollisionWarning?
+    public let customLabel: String?
+    public let stateEnteredAt: Date
     public let lastUpdatedAt: Date
 
     public init(
@@ -338,6 +340,8 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
         loopAlert: LoopAlert? = nil,
         hasUnverifiedEdits: Bool = false,
         collisionWarning: CollisionWarning? = nil,
+        customLabel: String? = nil,
+        stateEnteredAt: Date? = nil,
         lastUpdatedAt: Date
     ) {
         self.id = id
@@ -368,6 +372,8 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
         self.loopAlert = loopAlert
         self.hasUnverifiedEdits = hasUnverifiedEdits
         self.collisionWarning = collisionWarning
+        self.customLabel = customLabel
+        self.stateEnteredAt = stateEnteredAt ?? lastUpdatedAt
         self.lastUpdatedAt = lastUpdatedAt
     }
 
@@ -377,6 +383,21 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
 
     public var needsAttention: Bool {
         !pendingRequests.isEmpty || loopAlert != nil || collisionWarning != nil
+    }
+
+    /// Compact human-readable duration spent in the current state (`14s`, `4m`, `1h 12m`).
+    public func elapsedDurationString(at now: Date = Date()) -> String {
+        let elapsed = max(0, Int(now.timeIntervalSince(stateEnteredAt)))
+        if elapsed < 60 {
+            return "\(elapsed)s"
+        }
+        let mins = elapsed / 60
+        if mins < 60 {
+            return "\(mins)m"
+        }
+        let hours = mins / 60
+        let remMins = mins % 60
+        return remMins == 0 ? "\(hours)h" : "\(hours)h \(remMins)m"
     }
 
     public var accessibleStatusLabel: String {
@@ -392,10 +413,11 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
             badges.append("checkout collision with \(collisionWarning.conflictingCharacters.joined(separator: ", "))")
         }
         let branchSuffix = gitBranch.map { " on \($0)" } ?? ""
+        let labelPrefix = customLabel.map { "\($0) — " } ?? ""
         if !badges.isEmpty {
-            return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(badges.joined(separator: ", ")) — \(digestSummary)"
+            return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(labelPrefix)\(badges.joined(separator: ", ")) — \(digestSummary)"
         }
-        return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(activityLabel)"
+        return "\(projectName)\(branchSuffix) (\(provider.displayName)): \(labelPrefix)\(activityLabel)"
     }
 }
 

@@ -12,7 +12,16 @@ Each 8-bit character on your perch represents a live interactive session across 
 
 ---
 
-## Quick Start (60 Seconds)
+## Install & Quick Start
+
+### Option A: macOS App Release (Zero Toolchain)
+Download `PixelPerch-<version>-macos-arm64.dmg` from GitHub Releases (or use the bundled Homebrew Cask in [`packaging/homebrew/Casks/pixel-perch.rb`](packaging/homebrew/Casks/pixel-perch.rb)), drag **PixelPerch.app** to `/Applications`, and launch it. The `.app` bundle embeds `perch` and `perch-discover`, so clicking **Setup & Flow → Connect Detected Agents** sets up hooks with zero terminal setup required.
+
+- **Global Hotkey (`⌃⌥Space`):** Jump straight to the highest-priority blocked, looping, or unread session from any app (zero Accessibility permission required).
+- **In-App Controls (`Setup & Flow` tab):** Always-accessible agent health, 1-click **Chain Notify** for Codex, **Verify before stop** toggle, opt-in high-signal escalation notifications, **Launch at Login**, and **Today's Flow** 24h metrics.
+- **Session Context at a Glance:** Live elapsed timers (`Waiting 4m`), local changed-file previews (`2 changed: Auth.swift, Tests.swift`), 1-click **Copy Handoff**, and inline local task labels.
+
+### Option B: Build from Source (Swift 6.0+)
 
 Requires **Swift 6.0+** (macOS 14+ for the menu bar app; macOS or Linux for the `perch` CLI and test suite).
 
@@ -25,15 +34,17 @@ swift run perch doctor
 
 # 3. Install CLI binaries into ~/.local/bin (add --app on macOS for PixelPerch.app)
 ./scripts/install.sh
-# macOS menu bar app:
+# macOS menu bar app (bundles perch + perch-discover inside PixelPerch.app):
 ./scripts/install.sh --app
 
-# 4. Safely connect detected local agents (add --verify-before-stop to nudge verification before stopping)
+# 4. Safely connect detected local agents (add --chain to preserve an existing Codex notify hook)
 perch connect
 
 # 5. Watch live sessions in your terminal (or launch ~/Applications/PixelPerch.app on macOS)
 perch status --watch
 ```
+
+To build a distributable macOS `.dmg` + `.zip` + SHA-256 locally: `./scripts/package-release.sh 0.2.0 dist` (automated on `v*` tag pushes via `.github/workflows/release.yml`).
 
 ---
 
@@ -53,11 +64,12 @@ perch status --watch
 | --- | --- |
 | `perch demo` | Offline preview showing 3 concurrent sessions (Claude Code, Codex CLI, Antigravity IDE) |
 | `perch doctor [--json]` | Inspects detected agents, hook status, quality gates, storage permissions, and art packs |
-| `perch connect [agent \| all]` | Safely installs user-scope hooks (`--verify-before-stop` enables the opt-in Stop verification gate; `--no-verify-before-stop` disables it) |
-| `perch disconnect [agent \| all]` | Surgically removes **only** Pixel Perch entries, preserving unrelated hooks & settings |
+| `perch connect [agent \| all]` | Safely installs user-scope hooks (`--verify-before-stop` / `--no-verify-before-stop` toggles the Stop gate; `--chain` preserves & chains an existing Codex `notify` hook) |
+| `perch disconnect [agent \| all]` | Surgically removes **only** Pixel Perch entries (and automatically restores any chained Codex `notify` hook) |
 | `perch discover [--json] [--explain] [--watch]` | Read-only live process discovery with git branch/worktree context (`--explain` shows why processes matched or were skipped) |
-| `perch status [--json] [--watch]` | Live shelf snapshot combining discovery, pending approvals, loop alerts, and collision warnings |
+| `perch status [--json] [--watch]` | Live shelf snapshot with elapsed state timers, pinned labels, pending approvals, loop alerts, and collision warnings |
 | `perch next [--dry-run] [--json]` | Jumps to the highest-priority session needing you (approval -> thrash loop -> collision -> unread review) and tracks focus cursors |
+| `perch label <session> <note \| --clear>` | Pins or clears a local-only task note (`0600` storage) on a live session without storing prompts |
 | `perch insights [--days N] [--json]` | Analyzes local approval wait times, thrash loops, and unverified edit rates without leaving your machine |
 | `perch handoff <id \| tty \| project> [--to agent]` | Builds a privacy-safe handoff brief with branch, milestones, diff stat, and resume command |
 | `perch focus <id \| tty \| project>` | Switches to a verified tab, tmux pane, or IDE window without guessing |
@@ -73,7 +85,7 @@ The standalone read-only probe `perch-discover` remains available for scripting 
 `perch connect` edits user-scope config files atomically via POSIX `rename()`:
 
 - **Claude Code:** `~/.claude/settings.json` (respects `CLAUDE_CONFIG_DIR`)
-- **Codex CLI:** `~/.codex/config.toml` (respects `CODEX_HOME`; refuses safely if an unmanaged root `notify` key already exists so your config is never corrupted)
+- **Codex CLI:** `~/.codex/config.toml` (respects `CODEX_HOME`; refuses safely by default if an unmanaged root `notify` key exists, or pass `--chain` / click **Chain Notify** in-app to wrap & preserve it with automatic restoration on `perch disconnect codex`)
 - **Antigravity:** `~/.gemini/config/hooks.json` (respects `ANTIGRAVITY_CONFIG_DIR`; strictly read-only hooks that emit `{}` and never auto-approve tool calls)
 
 Every write checks for concurrent modifications, preserves unrelated hooks, TOML comments, and original POSIX permissions, and leaves malformed files byte-for-byte untouched.
