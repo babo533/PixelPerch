@@ -139,4 +139,53 @@ private func makeMinimalPNG(width: Int, height: Int) -> Data {
     #expect(island.pixels.contains { $0.color == .init(hex: 0xB27D67) })
 }
 
+@Test func classicCrewSupportsAllThemesAccessoriesAndPrivateCustomizationStore() throws {
+    for character in ClassicCrewSprites.CharacterID.allCases {
+        let baseline = ClassicCrewSprites.sprite(for: character)
+        for theme in CharacterColorTheme.allCases where theme != .classic {
+            let themed = ClassicCrewSprites.sprite(
+                for: character,
+                customization: CharacterCustomization(theme: theme, accessory: .none)
+            )
+            #expect(themed.width == 32 && themed.height == 30)
+            #expect(themed.pixels.allSatisfy { $0.x >= 0 && $0.x < 32 && $0.y >= 0 && $0.y < 30 })
+            #expect(themed.pixels != baseline.pixels)
+        }
+        for accessory in CharacterAccessory.allCases where accessory != .none {
+            let dressed = ClassicCrewSprites.sprite(
+                for: character,
+                customization: CharacterCustomization(theme: .classic, accessory: accessory)
+            )
+            #expect(dressed.width == 32 && dressed.height == 30)
+            #expect(dressed.pixels.allSatisfy { $0.x >= 0 && $0.x < 32 && $0.y >= 0 && $0.y < 30 })
+            #expect(dressed.pixels != baseline.pixels)
+        }
+    }
+
+    let longName = "  Nova\nSuperLongCharacterNickname  "
+    let sanitized = CharacterCustomization.sanitizeNickname(longName)
+    #expect(sanitized == "Nova SuperLongCharac")
+    #expect(CharacterCustomization.sanitizeNickname("   \n ") == nil)
+
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pp-custom-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let store = CrewCustomizationStore(directoryURL: tempDir)
+    var profile = CrewCustomizationProfile()
+    profile.set(CharacterCustomization(theme: .midnight, accessory: .shades, nickname: "Nova"), for: .pip)
+    profile.set(CharacterCustomization(theme: .sakura, accessory: .crown, nickname: nil), for: .moss)
+    try store.save(profile)
+
+    let loaded = store.load()
+    #expect(loaded == profile)
+    #expect(loaded.displayName(for: .pip) == "Nova")
+    #expect(loaded.displayName(for: .moss) == "Moss")
+    #expect(loaded.customization(for: .pip).theme == .midnight)
+    #expect(loaded.customization(for: .pip).accessory == .shades)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect((perms & 0o777) == 0o600)
+}
+
 

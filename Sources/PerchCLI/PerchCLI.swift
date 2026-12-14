@@ -117,6 +117,8 @@ public struct PerchCLI: Sendable {
             return await runFocus(args: Array(args.dropFirst()))
         case "packs":
             return runPacks(args: Array(args.dropFirst()))
+        case "customize":
+            return runCustomize(args: Array(args.dropFirst()))
         case "privacy":
             return runPrivacy(args: Array(args.dropFirst()))
         case "demo":
@@ -1667,6 +1669,7 @@ public struct PerchCLI: Sendable {
           packs       List bundled packs or validate a custom 8-bit art pack
           demo        Preview Pixel Perch offline with simulated sessions
           privacy     Show Pixel Perch's local-first privacy contract
+          customize   Customize crew color themes, pixel accessories, and nicknames
           hook        Internal fast hook receiver invoked by agent configs
 
         Global Options:
@@ -1682,6 +1685,188 @@ public struct PerchCLI: Sendable {
           perch status --watch
 
         """
+    }
+
+    // MARK: - customize
+
+    private struct CustomizeEntryJSON: Codable, Sendable {
+        let characterId: String
+        let displayName: String
+        let defaultName: String
+        let theme: String
+        let accessory: String
+        let nickname: String?
+    }
+
+    private func runCustomize(args: [String]) -> CLIResult {
+        var jsonOutput = false
+        var listOnly = false
+        var reset = false
+        var clearName = false
+        var targetCharacterRaw: String?
+        var themeArg: String?
+        var accessoryArg: String?
+        var nameArg: String?
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "-h", "--help":
+                let themes = CharacterColorTheme.allCases.map(\.rawValue).joined(separator: ", ")
+                let accessories = CharacterAccessory.allCases.map(\.rawValue).joined(separator: ", ")
+                return CLIResult(exitCode: 0, stdout: """
+                Usage:
+                  perch customize [--json]
+                  perch customize <pip|moss|fig|sunny> [--theme <theme>] [--accessory <accessory>] [--name <nickname> | --clear-name] [--json]
+                  perch customize --reset [pip|moss|fig|sunny] [--json]
+
+                Customize your Classic Crew characters locally (saved mode 0600, shared live with PixelPerch.app).
+
+                Themes:      \(themes)
+                Accessories: \(accessories)
+
+                """)
+            case "--json":
+                jsonOutput = true
+            case "--list":
+                listOnly = true
+            case "--reset":
+                reset = true
+            case "--clear-name":
+                clearName = true
+            case "--theme":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: --theme requires a value.\n")
+                }
+                i += 1
+                themeArg = args[i]
+            case "--accessory":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: --accessory requires a value.\n")
+                }
+                i += 1
+                accessoryArg = args[i]
+            case "--name":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: --name requires a value.\n")
+                }
+                i += 1
+                nameArg = args[i]
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: unknown option '\(arg)'.\n")
+                }
+                if targetCharacterRaw == nil {
+                    targetCharacterRaw = arg
+                } else {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: unexpected argument '\(arg)'.\n")
+                }
+            }
+            i += 1
+        }
+
+        let store = CrewCustomizationStore(directoryURL: journal.directoryURL)
+        var profile = store.load()
+
+        func parseCharacter(_ raw: String) -> ClassicCrewSprites.CharacterID? {
+            ClassicCrewSprites.CharacterID(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+
+        if reset {
+            if let raw = targetCharacterRaw {
+                guard let character = parseCharacter(raw) else {
+                    return CLIResult(exitCode: 2, stderr: "perch customize: unknown character '\(raw)'. Choose pip, moss, fig, or sunny.\n")
+                }
+                profile.reset(character: character)
+            } else {
+                profile.resetAll()
+            }
+            do {
+                try store.save(profile)
+            } catch {
+                return CLIResult(exitCode: 1, stderr: "perch customize: failed to save profile: \(error.localizedDescription)\n")
+            }
+            return formatCustomizeOutput(profile: profile, jsonOutput: jsonOutput, header: "Reset crew customization.")
+        }
+
+        let hasMutation = themeArg != nil || accessoryArg != nil || nameArg != nil || clearName
+        if !hasMutation || listOnly {
+            if let raw = targetCharacterRaw, parseCharacter(raw) == nil {
+                return CLIResult(exitCode: 2, stderr: "perch customize: unknown character '\(raw)'. Choose pip, moss, fig, or sunny.\n")
+            }
+            return formatCustomizeOutput(profile: profile, jsonOutput: jsonOutput, header: "Pixel Perch Crew Customization")
+        }
+
+        guard let rawChar = targetCharacterRaw, let character = parseCharacter(rawChar) else {
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch customize: specify a character (pip, moss, fig, or sunny) when setting --theme, --accessory, or --name.\n"
+            )
+        }
+
+        var entry = profile.customization(for: character)
+        if let rawTheme = themeArg {
+            guard let parsed = CharacterColorTheme(rawValue: rawTheme.lowercased()) else {
+                let valid = CharacterColorTheme.allCases.map(\.rawValue).joined(separator: ", ")
+                return CLIResult(exitCode: 2, stderr: "perch customize: unknown theme '\(rawTheme)'. Valid themes: \(valid)\n")
+            }
+            entry.theme = parsed
+        }
+        if let rawAccessory = accessoryArg {
+            guard let parsed = CharacterAccessory(rawValue: rawAccessory.lowercased()) else {
+                let valid = CharacterAccessory.allCases.map(\.rawValue).joined(separator: ", ")
+                return CLIResult(exitCode: 2, stderr: "perch customize: unknown accessory '\(rawAccessory)'. Valid accessories: \(valid)\n")
+            }
+            entry.accessory = parsed
+        }
+        if clearName {
+            entry.nickname = nil
+        } else if let rawName = nameArg {
+            entry.nickname = CharacterCustomization.sanitizeNickname(rawName)
+        }
+
+        profile.set(entry, for: character)
+        do {
+            try store.save(profile)
+        } catch {
+            return CLIResult(exitCode: 1, stderr: "perch customize: failed to save profile: \(error.localizedDescription)\n")
+        }
+        return formatCustomizeOutput(
+            profile: profile,
+            jsonOutput: jsonOutput,
+            header: "Updated \(profile.displayName(for: character)) (\(character.rawValue))."
+        )
+    }
+
+    private func formatCustomizeOutput(
+        profile: CrewCustomizationProfile,
+        jsonOutput: Bool,
+        header: String
+    ) -> CLIResult {
+        let entries = ClassicCrewSprites.CharacterID.allCases.map { character -> CustomizeEntryJSON in
+            let c = profile.customization(for: character)
+            return CustomizeEntryJSON(
+                characterId: character.rawValue,
+                displayName: c.resolvedName(for: character),
+                defaultName: character.displayName,
+                theme: c.theme.rawValue,
+                accessory: c.accessory.rawValue,
+                nickname: c.nickname
+            )
+        }
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSONArray(entries) + "\n")
+        }
+        var lines = ["\(header)", ""]
+        for entry in entries {
+            let nameSuffix = entry.nickname != nil ? " (default: \(entry.defaultName))" : ""
+            lines.append("  [\(entry.characterId)] \(entry.displayName)\(nameSuffix) — theme=\(entry.theme) · accessory=\(entry.accessory)")
+        }
+        lines.append("")
+        lines.append("Themes:      \(CharacterColorTheme.allCases.map(\.rawValue).joined(separator: ", "))")
+        lines.append("Accessories: \(CharacterAccessory.allCases.map(\.rawValue).joined(separator: ", "))")
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
     private struct PrivacyContractJSON: Codable, Sendable {

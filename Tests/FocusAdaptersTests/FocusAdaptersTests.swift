@@ -258,10 +258,11 @@ private final class SequencedCommandRunner: CommandRunner, @unchecked Sendable {
 
 @Test func processCommandRunnerDrainsLargeStdoutAndStderrWithoutDeadlocking() throws {
     let runner = ProcessCommandRunner()
-    // Emit >128KB to BOTH stdout and stderr concurrently to exceed typical 16KB-64KB OS pipe buffers.
+    // Emit >128KB to BOTH stdout and stderr concurrently using pure POSIX tools
+    // (works in minimal Linux containers without python3 as well as macOS).
     let result = try runner.run(
         executable: "/bin/sh",
-        arguments: ["-c", "python3 -c 'import sys; sys.stdout.write(\"O\"*150000); sys.stdout.flush(); sys.stderr.write(\"E\"*150000); sys.stderr.flush()'"]
+        arguments: ["-c", "dd if=/dev/zero bs=150000 count=1 2>/dev/null | tr '\\0' 'O'; dd if=/dev/zero bs=150000 count=1 2>/dev/null | tr '\\0' 'E' >&2"]
     )
     #expect(result.exitCode == 0)
     #expect(result.stdout.count == 150_000)

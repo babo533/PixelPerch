@@ -492,6 +492,8 @@ private enum PixelSpriteImageCache {
         let showAlert: Bool
         let showSleep: Bool
         let showSparkle: Bool
+        let theme: CharacterColorTheme
+        let accessory: CharacterAccessory
     }
 
     private static var spriteCache: [SpriteKey: CGImage] = [:]
@@ -501,9 +503,17 @@ private enum PixelSpriteImageCache {
         for character: ClassicCrewSprites.CharacterID,
         showAlert: Bool,
         showSleep: Bool,
-        showSparkle: Bool
+        showSparkle: Bool,
+        customization: CharacterCustomization = .default
     ) -> CGImage? {
-        let key = SpriteKey(character: character, showAlert: showAlert, showSleep: showSleep, showSparkle: showSparkle)
+        let key = SpriteKey(
+            character: character,
+            showAlert: showAlert,
+            showSleep: showSleep,
+            showSparkle: showSparkle,
+            theme: customization.theme,
+            accessory: customization.accessory
+        )
         if let existing = spriteCache[key] {
             return existing
         }
@@ -511,7 +521,8 @@ private enum PixelSpriteImageCache {
             for: character,
             showAlert: showAlert,
             showSleep: showSleep,
-            showSparkle: showSparkle
+            showSparkle: showSparkle,
+            customization: customization
         )
         guard let image = makeCGImage(from: grid) else { return nil }
         spriteCache[key] = image
@@ -527,7 +538,7 @@ private enum PixelSpriteImageCache {
         return image
     }
 
-    private static func makeCGImage(from grid: ClassicCrewSprites.PixelGrid) -> CGImage? {
+    private static func makeCGImage(from grid: ClassicCrewSprites.SpriteGrid) -> CGImage? {
         let width = grid.width
         let height = grid.height
         guard width > 0, height > 0 else { return nil }
@@ -567,6 +578,7 @@ struct PixelSpriteView: View {
     let reduceMotion: Bool
     var width: CGFloat = 48
     var isHovered: Bool = false
+    var customization: CharacterCustomization = .default
 
     private var height: CGFloat {
         width * CGFloat(ClassicCrewSprites.spriteHeight) / CGFloat(ClassicCrewSprites.spriteWidth)
@@ -578,7 +590,8 @@ struct PixelSpriteView: View {
             for: crewMember,
             showAlert: animationState == .alert,
             showSleep: animationState == .sleeping || (crewMember == .fig && animationState == .idle),
-            showSparkle: animationState == .celebrate
+            showSparkle: animationState == .celebrate,
+            customization: customization
         )
 
         Group {
@@ -816,6 +829,10 @@ final class ShelfViewModel: ObservableObject {
         }
     }
     @Published var showingNotchSetup: Bool = false
+    @Published var showingNotchCustomizer: Bool = false
+    @Published var customizingCharacter: ClassicCrewSprites.CharacterID = .pip
+    @Published var customizationNicknameDraft: String = ""
+    @Published var crewCustomization: CrewCustomizationProfile = CrewCustomizationProfile()
     @Published var hasShownFirstRunWelcome: Bool {
         didSet {
             UserDefaults.standard.set(hasShownFirstRunWelcome, forKey: Self.firstRunWelcomeDefaultsKey)
@@ -855,6 +872,7 @@ final class ShelfViewModel: ObservableObject {
     private let store = SessionStore()
     private let discovery = SessionDiscovery()
     private let journal = LocalEventJournal()
+    private let customizationStore = CrewCustomizationStore()
     private let configManager = HookConfigManager()
     private let focusCoordinator = FocusCoordinator()
     private let floatingController = FloatingPerchController()
@@ -911,6 +929,9 @@ final class ShelfViewModel: ObservableObject {
         let savedNotify = UserDefaults.standard.object(forKey: Self.notificationsDefaultsKey) as? Bool
         self.notifyOnEscalations = savedNotify ?? false
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        let loadedCustomization = customizationStore.load()
+        self.crewCustomization = loadedCustomization
+        self.customizationNicknameDraft = loadedCustomization.customization(for: .pip).nickname ?? ""
 
         var ignoredBundleIDs: Set<String> = [JumpBackTracker.pixelPerchBundleIdentifier]
         if let ownBundleID = Bundle.main.bundleIdentifier, !ownBundleID.isEmpty {
@@ -931,6 +952,7 @@ final class ShelfViewModel: ObservableObject {
                 self.isNotchHovered = hovering
                 if !hovering && !self.isNotchPinnedOpen {
                     self.showingNotchSetup = false
+                    self.showingNotchCustomizer = false
                 }
                 self.syncNotchVisualState()
             }
@@ -1025,7 +1047,75 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        showingNotchCustomizer = false
         syncNotchVisualState()
+    }
+
+    func customization(for characterId: String) -> CharacterCustomization {
+        crewCustomization.customization(forCharacterId: characterId)
+    }
+
+    func customization(for character: ClassicCrewSprites.CharacterID) -> CharacterCustomization {
+        crewCustomization.customization(for: character)
+    }
+
+    func displayName(for characterId: String) -> String {
+        crewCustomization.displayName(forCharacterId: characterId)
+    }
+
+    func displayName(for character: ClassicCrewSprites.CharacterID) -> String {
+        crewCustomization.displayName(for: character)
+    }
+
+    func selectCharacterToCustomize(_ character: ClassicCrewSprites.CharacterID) {
+        customizingCharacter = character
+        customizationNicknameDraft = crewCustomization.customization(for: character).nickname ?? ""
+    }
+
+    func setCharacterTheme(_ theme: CharacterColorTheme, for character: ClassicCrewSprites.CharacterID) {
+        var entry = crewCustomization.customization(for: character)
+        entry.theme = theme
+        crewCustomization.set(entry, for: character)
+        persistCrewCustomization(banner: "\(displayName(for: character)) theme → \(theme.displayName)")
+    }
+
+    func setCharacterAccessory(_ accessory: CharacterAccessory, for character: ClassicCrewSprites.CharacterID) {
+        var entry = crewCustomization.customization(for: character)
+        entry.accessory = accessory
+        crewCustomization.set(entry, for: character)
+        let label = accessory == .none ? "no accessory" : accessory.displayName
+        persistCrewCustomization(banner: "\(displayName(for: character)) → \(label)")
+    }
+
+    func saveCustomNicknameDraft() {
+        var entry = crewCustomization.customization(for: customizingCharacter)
+        entry.nickname = CharacterCustomization.sanitizeNickname(customizationNicknameDraft)
+        crewCustomization.set(entry, for: customizingCharacter)
+        customizationNicknameDraft = entry.nickname ?? ""
+        persistCrewCustomization(banner: "Updated name → \(displayName(for: customizingCharacter))")
+    }
+
+    func resetCharacterCustomization(for character: ClassicCrewSprites.CharacterID? = nil) {
+        if let character {
+            crewCustomization.reset(character: character)
+            if customizingCharacter == character {
+                customizationNicknameDraft = ""
+            }
+            persistCrewCustomization(banner: "Reset \(character.displayName) to classic")
+        } else {
+            crewCustomization.resetAll()
+            customizationNicknameDraft = ""
+            persistCrewCustomization(banner: "Reset crew to classic")
+        }
+    }
+
+    private func persistCrewCustomization(banner: String) {
+        do {
+            try customizationStore.save(crewCustomization)
+            lastStatusBanner = banner
+        } catch {
+            lastStatusBanner = "Could not save crew style."
+        }
     }
 
     func applyDisplayMode() {
@@ -1047,12 +1137,14 @@ final class ShelfViewModel: ObservableObject {
             isNotchHovered = false
             isNotchPinnedOpen = false
             showingNotchSetup = false
+            showingNotchCustomizer = false
             notchController.setVisible(false, model: self, visualState: .collapsed, sessionCount: 0, hasOverflow: false)
             floatingController.setVisible(true, model: self)
         case .menuBarOnly:
             isNotchHovered = false
             isNotchPinnedOpen = false
             showingNotchSetup = false
+            showingNotchCustomizer = false
             notchController.setVisible(false, model: self, visualState: .collapsed, sessionCount: 0, hasOverflow: false)
             floatingController.setVisible(false, model: self)
         }
@@ -1062,6 +1154,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchPinnedOpen.toggle()
         if !isNotchPinnedOpen {
             showingNotchSetup = false
+            showingNotchCustomizer = false
         }
         syncNotchVisualState()
     }
@@ -1075,6 +1168,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        showingNotchCustomizer = false
         syncNotchVisualState()
     }
 
@@ -1292,6 +1386,10 @@ final class ShelfViewModel: ObservableObject {
 
         pollCounter += 1
         if pollCounter == 1 || pollCounter % 3 == 0 {
+            let loadedCustomization = customizationStore.load()
+            if loadedCustomization != crewCustomization {
+                crewCustomization = loadedCustomization
+            }
             let uniqueDirs = Array(Set(next.sessions.compactMap(\.workingDirectory).filter { !$0.isEmpty }))
             let events = journal.loadEvents()
             let since24h = Date().addingTimeInterval(-86400)
@@ -1811,8 +1909,14 @@ struct NotchPerchView: View {
             HStack(spacing: 3) {
                 if leftSessions.isEmpty {
                     if model.notchMetrics.hasHardwareNotch {
-                        PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: true, width: 20)
-                            .accessibilityLabel("Pixel Perch quiet — no live agent sessions")
+                        PixelSpriteView(
+                            characterId: "fig",
+                            animationState: .sleeping,
+                            reduceMotion: true,
+                            width: 20,
+                            customization: model.customization(for: .fig)
+                        )
+                        .accessibilityLabel("Pixel Perch quiet — no live agent sessions")
                     } else {
                         Circle()
                             .fill(Color.white.opacity(0.28))
@@ -1833,7 +1937,13 @@ struct NotchPerchView: View {
                     Color.clear
                 } else if visible.isEmpty {
                     HStack(spacing: 5) {
-                        PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: true, width: 20)
+                        PixelSpriteView(
+                            characterId: "fig",
+                            animationState: .sleeping,
+                            reduceMotion: true,
+                            width: 20,
+                            customization: model.customization(for: .fig)
+                        )
                         Text("Pixel Perch")
                             .font(.system(size: 10, weight: .semibold, design: .rounded))
                             .foregroundStyle(Color.white.opacity(0.68))
@@ -1881,7 +1991,8 @@ struct NotchPerchView: View {
                 characterId: session.characterId,
                 animationState: session.animationState,
                 reduceMotion: true,
-                width: 20
+                width: 20,
+                customization: model.customization(for: session.characterId)
             )
             if session.needsAttention || session.state == .working {
                 Circle()
@@ -1895,7 +2006,13 @@ struct NotchPerchView: View {
 
     private var welcomePeekBanner: some View {
         HStack(spacing: 6) {
-            PixelSpriteView(characterId: "pip", animationState: .celebrate, reduceMotion: reduceMotion, width: 24)
+            PixelSpriteView(
+                characterId: "pip",
+                animationState: .celebrate,
+                reduceMotion: reduceMotion,
+                width: 24,
+                customization: model.customization(for: .pip)
+            )
             Text("Pixel Perch ready")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Color.white)
@@ -1903,6 +2020,7 @@ struct NotchPerchView: View {
             Spacer(minLength: 2)
             notchActionPill(title: "Connect", tint: Color.accentColor.opacity(0.85)) {
                 model.isNotchPinnedOpen = true
+                model.showingNotchCustomizer = false
                 model.showingNotchSetup = true
                 model.connectDetectedAgents()
                 model.syncNotchVisualState()
@@ -1934,7 +2052,7 @@ struct NotchPerchView: View {
     }
 
     private func peekingBanner(for escalation: SessionSnapshot, now: Date) -> some View {
-        let crew = ClassicCrewSprites.CharacterID.from(characterId: escalation.characterId)
+        let crewName = model.displayName(for: escalation.characterId)
         return HStack(spacing: 8) {
             Button {
                 model.focus(session: escalation)
@@ -1944,9 +2062,10 @@ struct NotchPerchView: View {
                         characterId: escalation.characterId,
                         animationState: escalation.animationState,
                         reduceMotion: reduceMotion,
-                        width: 24
+                        width: 24,
+                        customization: model.customization(for: escalation.characterId)
                     )
-                    Text("\(crew.displayName) · \(escalation.projectName) · \(sessionAlertLabel(for: escalation)) · \(escalation.elapsedDurationString(at: now))")
+                    Text("\(crewName) · \(escalation.projectName) · \(sessionAlertLabel(for: escalation)) · \(escalation.elapsedDurationString(at: now))")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.white)
                         .lineLimit(1)
@@ -2018,10 +2137,26 @@ struct NotchPerchView: View {
             Spacer(minLength: 0)
                 .frame(width: notchWidth)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Button {
+                    model.showingNotchCustomizer.toggle()
+                    if model.showingNotchCustomizer {
+                        model.showingNotchSetup = false
+                        model.isNotchPinnedOpen = true
+                        model.syncNotchVisualState()
+                    }
+                } label: {
+                    Image(systemName: model.showingNotchCustomizer ? "paintbrush.fill" : "paintbrush")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(model.showingNotchCustomizer ? Color.accentColor : Color.white.opacity(0.68))
+                }
+                .buttonStyle(.plain)
+                .help("Customize crew themes & accessories")
+
                 Button {
                     model.showingNotchSetup.toggle()
                     if model.showingNotchSetup {
+                        model.showingNotchCustomizer = false
                         model.isNotchPinnedOpen = true
                         model.syncNotchVisualState()
                     }
@@ -2075,13 +2210,37 @@ struct NotchPerchView: View {
             // Grassy island + Classic Crew stage
             VStack(spacing: 0) {
                 HStack(alignment: .bottom, spacing: 10) {
-                    if stageSessions.isEmpty {
-                        PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: reduceMotion, width: 48)
+                    if model.showingNotchCustomizer {
+                        ForEach(ClassicCrewSprites.CharacterID.allCases, id: \.self) { character in
+                            Button {
+                                model.selectCharacterToCustomize(character)
+                            } label: {
+                                PixelSpriteView(
+                                    characterId: character.rawValue,
+                                    animationState: character == .fig ? .idle : .working,
+                                    reduceMotion: reduceMotion,
+                                    width: 50,
+                                    isHovered: model.customizingCharacter == character,
+                                    customization: model.customization(for: character)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Customize \(model.displayName(for: character))")
+                        }
+                    } else if stageSessions.isEmpty {
+                        PixelSpriteView(
+                            characterId: "fig",
+                            animationState: .sleeping,
+                            reduceMotion: reduceMotion,
+                            width: 48,
+                            customization: model.customization(for: .fig)
+                        )
                     } else {
                         ForEach(stageSessions, id: \.id) { session in
                             Button {
                                 model.selectedSessionId = session.id
                                 model.showingNotchSetup = false
+                                model.showingNotchCustomizer = false
                                 model.focus(session: session)
                             } label: {
                                 PixelSpriteView(
@@ -2089,7 +2248,8 @@ struct NotchPerchView: View {
                                     animationState: session.animationState,
                                     reduceMotion: reduceMotion,
                                     width: 50,
-                                    isHovered: model.hoveredSessionId == session.id || highlighted?.id == session.id
+                                    isHovered: model.hoveredSessionId == session.id || highlighted?.id == session.id,
+                                    customization: model.customization(for: session.characterId)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -2116,7 +2276,7 @@ struct NotchPerchView: View {
             }
             .padding(.top, 2)
 
-            if !overflowSessions.isEmpty && !model.showingNotchSetup {
+            if !overflowSessions.isEmpty && !model.showingNotchSetup && !model.showingNotchCustomizer {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(overflowSessions, id: \.id) { session in
@@ -2158,8 +2318,10 @@ struct NotchPerchView: View {
                 .frame(height: 28)
             }
 
-            // Inline Setup card, active session detail card, or onboarding card
-            if model.showingNotchSetup {
+            // Inline Customizer, Setup card, active session detail card, or onboarding card
+            if model.showingNotchCustomizer {
+                notchCustomizeCrewCard
+            } else if model.showingNotchSetup {
                 notchQuickSetupCard
             } else if let active = highlighted {
                 notchSessionDetailCard(
@@ -2184,6 +2346,11 @@ struct NotchPerchView: View {
                         }
                         notchActionPill(title: "Preview Demo Crew", tint: Color.white.opacity(0.16)) {
                             model.previewDemoCrew = true
+                        }
+                        notchActionPill(title: "Customize Crew", tint: Color.white.opacity(0.14)) {
+                            model.showingNotchCustomizer = true
+                            model.isNotchPinnedOpen = true
+                            model.syncNotchVisualState()
                         }
                         Spacer(minLength: 4)
                     }
@@ -2229,6 +2396,93 @@ struct NotchPerchView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
+    }
+
+    private var notchCustomizeCrewCard: some View {
+        let character = model.customizingCharacter
+        let current = model.customization(for: character)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Customize \(model.displayName(for: character))")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 3) {
+                    ForEach(ClassicCrewSprites.CharacterID.allCases, id: \.self) { member in
+                        Button(member.displayName) {
+                            model.selectCharacterToCustomize(member)
+                        }
+                        .font(.system(size: 9.5, weight: character == member ? .bold : .medium))
+                        .foregroundStyle(character == member ? Color.black : Color.white.opacity(0.72))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(character == member ? Color.white : Color.white.opacity(0.12))
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 5) {
+                Text("Palette")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.60))
+                ForEach(CharacterColorTheme.allCases) { theme in
+                    Button {
+                        model.setCharacterTheme(theme, for: character)
+                    } label: {
+                        Circle()
+                            .fill(colorFromHex(theme.swatchHex))
+                            .frame(width: 14, height: 14)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white, lineWidth: current.theme == theme ? 2 : 0)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(theme.displayName)
+                }
+                Spacer(minLength: 4)
+                notchActionPill(title: "Reset", tint: Color.white.opacity(0.14)) {
+                    model.resetCharacterCustomization(for: character)
+                }
+                notchActionPill(title: "Done", tint: Color.accentColor.opacity(0.65)) {
+                    model.showingNotchCustomizer = false
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(CharacterAccessory.allCases) { accessory in
+                        Button(accessory.displayName) {
+                            model.setCharacterAccessory(accessory, for: character)
+                        }
+                        .font(.system(size: 9.5, weight: current.accessory == accessory ? .bold : .medium))
+                        .foregroundStyle(current.accessory == accessory ? Color.black : Color.white.opacity(0.82))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(current.accessory == accessory ? Color.white : Color.white.opacity(0.12))
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .padding(.horizontal, 14)
+    }
+
+    private func colorFromHex(_ hex: UInt32) -> Color {
+        Color(
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0
+        )
     }
 
     private var notchQuickSetupCard: some View {
@@ -2299,7 +2553,7 @@ struct NotchPerchView: View {
         now: Date,
         hasAttentionTarget: Bool
     ) -> some View {
-        let crew = ClassicCrewSprites.CharacterID.from(characterId: active.characterId)
+        let crewName = model.displayName(for: active.characterId)
         let changedFiles = model.changedFilesPreview(for: active)
         let badgeColor = sessionBadgeColor(for: active)
 
@@ -2341,7 +2595,7 @@ struct NotchPerchView: View {
             }
 
             // Dedicated byline row so action pills below never crowd or truncate
-            Text("\(crew.displayName) · \(active.provider.displayName) · \(active.terminalApp?.displayName ?? "Terminal")")
+            Text("\(crewName) · \(active.provider.displayName) · \(active.terminalApp?.displayName ?? "Terminal")")
                 .font(.system(size: 9.5, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.55))
                 .lineLimit(1)
@@ -2478,7 +2732,6 @@ struct FloatingPerchIslandView: View {
             Spacer(minLength: 0)
 
             if let active = highlighted {
-                let crew = ClassicCrewSprites.CharacterID.from(characterId: active.characterId)
                 let changedFiles = model.changedFilesPreview(for: active)
                 VStack(spacing: 0) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -2512,7 +2765,7 @@ struct FloatingPerchIslandView: View {
                                 .truncationMode(.tail)
                         }
                         HStack(spacing: 6) {
-                            Text("\(crew.displayName) · \(active.provider.displayName)")
+                            Text("\(model.displayName(for: active.characterId)) · \(active.provider.displayName)")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -2574,7 +2827,13 @@ struct FloatingPerchIslandView: View {
 
             HStack(alignment: .bottom, spacing: 6) {
                 if displayedSessions.isEmpty {
-                    PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: reduceMotion, width: 64)
+                    PixelSpriteView(
+                        characterId: "fig",
+                        animationState: .sleeping,
+                        reduceMotion: reduceMotion,
+                        width: 64,
+                        customization: model.customization(for: .fig)
+                    )
                 } else {
                     ForEach(displayedSessions, id: \.id) { session in
                         Button {
@@ -2585,7 +2844,8 @@ struct FloatingPerchIslandView: View {
                                 animationState: session.animationState,
                                 reduceMotion: reduceMotion,
                                 width: 68,
-                                isHovered: model.hoveredSessionId == session.id
+                                isHovered: model.hoveredSessionId == session.id,
+                                customization: model.customization(for: session.characterId)
                             )
                         }
                         .buttonStyle(.plain)
@@ -2778,7 +3038,13 @@ struct SessionPopoverView: View {
     private var emptySessionsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                PixelSpriteView(characterId: "fig", animationState: .sleeping, reduceMotion: reduceMotion, width: 48)
+                PixelSpriteView(
+                    characterId: "fig",
+                    animationState: .sleeping,
+                    reduceMotion: reduceMotion,
+                    width: 48,
+                    customization: model.customization(for: .fig)
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Waiting for first session")
                         .font(.subheadline.weight(.semibold))
@@ -2800,7 +3066,7 @@ struct SessionPopoverView: View {
 
     @ViewBuilder
     private func sessionRow(_ session: SessionSnapshot, now: Date) -> some View {
-        let crew = ClassicCrewSprites.CharacterID.from(characterId: session.characterId)
+        let crewName = model.displayName(for: session.characterId)
         let changedFiles = model.changedFilesPreview(for: session)
 
         VStack(alignment: .leading, spacing: 4) {
@@ -2813,7 +3079,8 @@ struct SessionPopoverView: View {
                         characterId: session.characterId,
                         animationState: session.animationState,
                         reduceMotion: reduceMotion,
-                        width: 46
+                        width: 46,
+                        customization: model.customization(for: session.characterId)
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
@@ -2858,7 +3125,7 @@ struct SessionPopoverView: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
-                        Text("\(crew.displayName) · \(session.provider.displayName) · \(session.terminalApp?.displayName ?? "Terminal")")
+                        Text("\(crewName) · \(session.provider.displayName) · \(session.terminalApp?.displayName ?? "Terminal")")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
                     }
@@ -3004,10 +3271,13 @@ struct SessionPopoverView: View {
                 .background(Color.secondary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                // 3. Agent Integrations
+                // 3. Customize Crew (Themes, Accessories & Nicknames)
+                customizeCrewCard
+
+                // 4. Agent Integrations
                 agentConnectionsCard
 
-                // 4. Guardrails & Preferences
+                // 5. Guardrails & Preferences
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Guardrails & Shortcuts")
                         .font(.caption.weight(.semibold))
@@ -3076,6 +3346,107 @@ struct SessionPopoverView: View {
             }
         }
         .frame(maxHeight: 340)
+    }
+
+    @ViewBuilder
+    private var customizeCrewCard: some View {
+        let character = model.customizingCharacter
+        let current = model.customization(for: character)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Customize Crew")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Reset") {
+                    model.resetCharacterCustomization(for: character)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
+                .font(.caption2)
+                .help("Reset \(character.displayName) back to classic appearance")
+            }
+
+            HStack(spacing: 10) {
+                PixelSpriteView(
+                    characterId: character.rawValue,
+                    animationState: character == .fig ? .idle : .working,
+                    reduceMotion: reduceMotion,
+                    width: 48,
+                    customization: current
+                )
+                VStack(alignment: .leading, spacing: 5) {
+                    Picker("Character", selection: Binding(
+                        get: { model.customizingCharacter },
+                        set: { model.selectCharacterToCustomize($0) }
+                    )) {
+                        ForEach(ClassicCrewSprites.CharacterID.allCases, id: \.self) { member in
+                            Text(member.displayName).tag(member)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    HStack(spacing: 6) {
+                        ForEach(CharacterColorTheme.allCases) { theme in
+                            Button {
+                                model.setCharacterTheme(theme, for: character)
+                            } label: {
+                                Circle()
+                                    .fill(
+                                        Color(
+                                            red: Double((theme.swatchHex >> 16) & 0xFF) / 255.0,
+                                            green: Double((theme.swatchHex >> 8) & 0xFF) / 255.0,
+                                            blue: Double(theme.swatchHex & 0xFF) / 255.0
+                                        )
+                                    )
+                                    .frame(width: 15, height: 15)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.primary, lineWidth: current.theme == theme ? 2 : 0)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(theme.displayName)
+                        }
+                    }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(CharacterAccessory.allCases) { accessory in
+                        Button(accessory.displayName) {
+                            model.setCharacterAccessory(accessory, for: character)
+                        }
+                        .font(.system(size: 10, weight: current.accessory == accessory ? .semibold : .regular))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(current.accessory == accessory ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("Custom name (default: \(character.displayName))", text: $model.customizationNicknameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit {
+                        model.saveCustomNicknameDraft()
+                    }
+                Button("Save") {
+                    model.saveCustomNicknameDraft()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder

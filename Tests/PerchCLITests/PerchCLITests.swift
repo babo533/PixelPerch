@@ -533,6 +533,40 @@ private struct MockFocusAdapter: FocusAdapter {
     #expect(unfocusNext.stderr.contains("Focus unavailable"))
 }
 
+@Test func cliCustomizeSetsThemesAccessoriesNicknamesAndResetsCleanly() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("pp-cli-custom-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path]
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        discovery: SessionDiscovery(provider: EmptyProcessProvider()),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: LocalEventJournal(directoryURL: dataDir),
+        environment: env
+    )
+
+    let setRes = await cli.run(arguments: ["customize", "pip", "--theme", "midnight", "--accessory", "headphones", "--name", "Nova"])
+    #expect(setRes.exitCode == 0)
+    #expect(setRes.stdout.contains("Updated Nova (pip)"))
+    #expect(setRes.stdout.contains("theme=midnight · accessory=headphones"))
+
+    let jsonRes = await cli.run(arguments: ["customize", "--json"])
+    #expect(jsonRes.exitCode == 0)
+    #expect(jsonRes.stdout.contains("\"displayName\" : \"Nova\""))
+    #expect(jsonRes.stdout.contains("\"accessory\" : \"headphones\""))
+
+    let badTheme = await cli.run(arguments: ["customize", "pip", "--theme", "neon-unicorn"])
+    #expect(badTheme.exitCode == 2)
+    #expect(badTheme.stderr.contains("unknown theme"))
+
+    let resetPip = await cli.run(arguments: ["customize", "--reset", "pip"])
+    #expect(resetPip.exitCode == 0)
+    #expect(resetPip.stdout.contains("[pip] Pip — theme=classic · accessory=none"))
+}
+
 
 
 
