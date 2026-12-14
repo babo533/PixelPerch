@@ -334,4 +334,211 @@ import Testing
     #expect(aDisabled.verifyBeforeStopEnabled == false)
 }
 
+@Test func codexChainExistingNotifyExecutesBothCommandsAndRestoresOriginalOnDisconnect() throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-chain-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+    let origLog = tempHome.appendingPathComponent("orig.log")
+    let perchLog = tempHome.appendingPathComponent("perch.log")
+
+    let origScript = tempHome.appendingPathComponent("orig-notify.sh")
+    try Data("#!/usr/bin/env bash\necho \"ORIG:$1\" >> '\(origLog.path)'\n".utf8).write(to: origScript)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: origScript.path)
+
+    let fakePerch = tempHome.appendingPathComponent("fake-perch.sh")
+    try Data("#!/usr/bin/env bash\npayload=$(cat)\necho \"PERCH:$*|STDIN:$payload\" >> '\(perchLog.path)'\n".utf8).write(to: fakePerch)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: fakePerch.path)
+
+    let codexURL = codexDir.appendingPathComponent("config.toml")
+    let originalConfig = """
+    # User Codex settings
+    model = "o3"
+    notify = ["\(origScript.path)"]
+
+    [mcp_servers.github]
+    command = "gh"
+    """
+    try Data(originalConfig.utf8).write(to: codexURL)
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path]
+    let manager = HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: fakePerch.path)
+
+    // Inspect flags conflict before chaining
+    let preInspect = manager.inspect(.codex)
+    #expect(preInspect.status == .notConnected)
+    #expect(preInspect.hasExistingNotifyConflict == true)
+
+    // Connect with chainExistingNotify: true wraps existing command cleanly
+    let chained = try manager.connect(.codex, chainExistingNotify: true)
+    #expect(chained.status == .connected)
+    #expect(chained.chainedExistingNotify == true)
+
+    // Verify script trailing newline and strict private permissions (0700 script, 0600 backup)
+    let wrapperURL = dataDir.appendingPathComponent("codex-notify-chain.sh")
+    let backupURL = dataDir.appendingPathComponent("codex-notify-original.json")
+    let wrapperContent = try String(contentsOf: wrapperURL, encoding: .utf8)
+    #expect(wrapperContent.hasSuffix("\n"))
+    let wrapperPerms = (try FileManager.default.attributesOfItem(atPath: wrapperURL.path)[.posixPermissions] as? NSNumber)?.intValue
+    let backupPerms = (try FileManager.default.attributesOfItem(atPath: backupURL.path)[.posixPermissions] as? NSNumber)?.intValue
+    #expect(wrapperPerms == 0o700)
+    #expect(backupPerms == 0o600)
+
+    // Executing the generated wrapper forwards payload to BOTH original command AND fake perch (via stdin)
+    let proc = Process()
+    proc.executableURL = wrapperURL
+    proc.arguments = [#"{"type":"agent-turn-complete","thread-id":"t-chain"}"#]
+    try proc.run()
+    proc.waitUntilExit()
+    #expect(proc.terminationStatus == 0)
+
+    let origOut = try String(contentsOf: origLog, encoding: .utf8)
+    let perchOut = try String(contentsOf: perchLog, encoding: .utf8)
+    #expect(origOut.contains("ORIG:{\"type\":\"agent-turn-complete\""))
+    #expect(perchOut.contains("PERCH:hook --provider codex --marker pixel-perch-hook"))
+    #expect(perchOut.contains("STDIN:{\"type\":\"agent-turn-complete\",\"thread-id\":\"t-chain\"}"))
+
+    // Idempotent reconnect preserves the chained wrapper
+    let reconnected = try manager.connect(.codex)
+    #expect(reconnected.status == .connected)
+    #expect(reconnected.chainedExistingNotify == true)
+
+    // Disconnect restores the EXACT original `notify = [...]` line and cleans up wrapper/backup
+    let afterDisconnect = try manager.disconnect(.codex)
+    #expect(afterDisconnect.status == .notConnected)
+    #expect(afterDisconnect.hasExistingNotifyConflict == true)
+    let restoredText = try String(contentsOf: codexURL, encoding: .utf8)
+    #expect(restoredText.contains("notify = [\"\(origScript.path)\"]"))
+    #expect(!restoredText.contains("pixel-perch-hook"))
+    #expect(!FileManager.default.fileExists(atPath: wrapperURL.path))
+}
+
+@Test func hookConfigManagerPreservesSymlinksClampsPermissionsAndRejectsReadOnlyTargets() throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-sym-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+
+    let claudeDir = tempHome.appendingPathComponent(".claude", isDirectory: true)
+    let dotfilesDir = tempHome.appendingPathComponent("dotfiles", isDirectory: true)
+    try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dotfilesDir, withIntermediateDirectories: true)
+
+    // 1. Symlinked settings.json -> dotfiles/claude-settings.json (mode 0600)
+    let realTarget = dotfilesDir.appendingPathComponent("claude-settings.json")
+    try Data("{\"theme\":\"dark\"}\n".utf8).write(to: realTarget)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: realTarget.path)
+
+    let symlinkURL = claudeDir.appendingPathComponent("settings.json")
+    try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: "../dotfiles/claude-settings.json")
+
+    let manager = HookConfigManager(homeDirectory: tempHome, environment: [:], helperExecutablePath: "/usr/local/bin/perch")
+    let report = try manager.connect(.claudeCode)
+    #expect(report.status == .connected)
+    #expect(report.expectedHookCount == 11)
+    #expect(report.installedHookCount == 11)
+
+    // Symlink itself MUST still be a symlink (never replaced by a regular file)!
+    let linkAttrs = try FileManager.default.attributesOfItem(atPath: symlinkURL.path)
+    #expect((linkAttrs[.type] as? FileAttributeType) == .typeSymbolicLink)
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path) == "../dotfiles/claude-settings.json")
+
+    // Target file must preserve 0600 (never symlink's 0777/0755) and contain PostToolUseFailure
+    let targetPerms = (try FileManager.default.attributesOfItem(atPath: realTarget.path)[.posixPermissions] as? NSNumber)?.intValue
+    #expect(targetPerms == 0o600)
+    let targetText = try String(contentsOf: realTarget, encoding: .utf8)
+    #expect(targetText.contains("PostToolUseFailure"))
+    #expect(targetText.contains("\"theme\" : \"dark\""))
+
+    // 2. Overly permissive 0777 target gets clamped to safe non-executable/non-world-writable 0644
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o777))], ofItemAtPath: realTarget.path)
+    _ = try manager.connect(.claudeCode)
+    let clampedPerms = (try FileManager.default.attributesOfItem(atPath: realTarget.path)[.posixPermissions] as? NSNumber)?.intValue
+    #expect(clampedPerms == 0o644)
+
+    // 3. Read-only target (0444, e.g. Nix store) fails cleanly without clobbering the symlink
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: realTarget.path)
+    defer {
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: realTarget.path)
+    }
+    do {
+        _ = try manager.connect(.claudeCode)
+        Issue.record("Expected read-only symlink target to fail cleanly")
+    } catch let error as HookConfigError {
+        if case let .ioFailed(_, reason) = error {
+            #expect(reason.contains("read-only"))
+        } else {
+            Issue.record("Expected ioFailed error for read-only target, got \(error)")
+        }
+    }
+    let linkAttrsAfterFail = try FileManager.default.attributesOfItem(atPath: symlinkURL.path)
+    #expect((linkAttrsAfterFail[.type] as? FileAttributeType) == .typeSymbolicLink)
+}
+
+@Test func codexChainSupportsInlineCommentsWithBracketsAndFlagLikePayloads() throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-toml-cmt-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+    let perchLog = tempHome.appendingPathComponent("perch-flag.log")
+    let fakePerch = tempHome.appendingPathComponent("fake-perch.sh")
+    try Data("#!/usr/bin/env bash\nprintf 'ARGS:%s|STDIN:%s\\n' \"$*\" \"$(cat)\" >> '\(perchLog.path)'\n".utf8).write(to: fakePerch)
+    try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: fakePerch.path)
+
+    let codexURL = codexDir.appendingPathComponent("config.toml")
+    let cfg = """
+    model = "o3"
+    notify = ["/usr/bin/true", "--ok", "arg#notcomment"] # inline comment with [brackets] and ]
+    """
+    try Data(cfg.utf8).write(to: codexURL)
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path]
+    let manager = HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: fakePerch.path)
+
+    let report = try manager.connect(.codex, chainExistingNotify: true)
+    #expect(report.status == .connected)
+    #expect(report.chainedExistingNotify == true)
+
+    // Payload starting with '-' is piped via stdin, never passed as a CLI flag to perch!
+    let wrapperURL = dataDir.appendingPathComponent("codex-notify-chain.sh")
+    let proc = Process()
+    proc.executableURL = wrapperURL
+    proc.arguments = ["--malicious-flag-looking-payload"]
+    try proc.run()
+    proc.waitUntilExit()
+    #expect(proc.terminationStatus == 0)
+
+    let perchOut = try String(contentsOf: perchLog, encoding: .utf8)
+    #expect(perchOut.contains("ARGS:hook --provider codex --marker pixel-perch-hook|STDIN:--malicious-flag-looking-payload"))
+
+    // Disconnect restores the original line including the inline comment verbatim
+    _ = try manager.disconnect(.codex)
+    let restored = try String(contentsOf: codexURL, encoding: .utf8)
+    #expect(restored.contains(#"notify = ["/usr/bin/true", "--ok", "arg#notcomment"] # inline comment with [brackets] and ]"#))
+}
+
+@Test func privacySafeClassifierHandlesEnvPrefixesCdChainsAndMultiTokenCommands() {
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "npm run build") == "build")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "npm run test") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "pnpm run test") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "pnpm run build") == "build")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "yarn run build") == "build")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "yarn run test:unit") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "CI=1 swift test") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "FOO=bar NODE_ENV=\"test\" pnpm run test --watch=false") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "cd api && pytest -q") == "test")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "cd \"my app\" && env CI=1 cargo build") == "build")
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "export FOO=1 && cd api && python3 -m pytest") == "test")
+
+    // Must not false-positive on unrelated commands mentioning test/build as arguments
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "echo \"swift test\"") == nil)
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "rm -rf build") == nil)
+    #expect(PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: "git commit -m \"fix test\"") == nil)
+}
+
+
 

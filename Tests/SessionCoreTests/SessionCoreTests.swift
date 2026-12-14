@@ -537,5 +537,238 @@ import Testing
     #expect(ordered.map(\.launchId) == ["l-app", "l-loop", "l-col2", "l-col"])
 }
 
+@Test func tracksStateElapsedDurationSessionLabelsAndChangedFilesSummary() async throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("perch-ux-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+    // 1. State transition elapsed timers & 0600 custom label persistence
+    let journal = LocalEventJournal(directoryURL: tempDir.appendingPathComponent("data", isDirectory: true))
+    journal.recordSessionLabel(sessionId: "l-ux", label: "  Stripe rounding fix  ")
+    let labels = journal.loadSessionLabels()
+    #expect(labels["l-ux"] == "Stripe rounding fix")
+    let attrs = try FileManager.default.attributesOfItem(atPath: journal.sessionLabelsFileURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect((perms & 0o777) == 0o600)
+
+    let store = SessionStore()
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+    await store.apply(SessionEvent(
+        eventId: "u1", provider: .claudeCode, sessionId: "s-ux", launchId: "l-ux",
+        kind: .sessionStart, timestamp: t0, workingDirectory: tempDir.path
+    ))
+    await store.apply(SessionEvent(
+        eventId: "u2", provider: .claudeCode, sessionId: "s-ux", launchId: "l-ux",
+        kind: .approvalRequested, timestamp: t0.addingTimeInterval(30),
+        requestId: "r-ux", requestLabel: "Allow migration?"
+    ))
+    await store.setCustomLabel(sessionId: "l-ux", label: labels["l-ux"])
+
+    let snap = try #require(await store.snapshot(at: t0.addingTimeInterval(270)).sessions.first)
+    #expect(snap.customLabel == "Stripe rounding fix")
+    #expect(snap.stateEnteredAt == t0.addingTimeInterval(30))
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(44)) == "14s")
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(270)) == "4m")
+    #expect(snap.elapsedDurationString(at: t0.addingTimeInterval(4350)) == "1h 12m")
+
+    // Clearing label removes it cleanly
+    journal.recordSessionLabel(sessionId: "l-ux", label: nil)
+    #expect(journal.loadSessionLabels()["l-ux"] == nil)
+
+    // 2. Real git changed-files preview (privacy-safe basenames only)
+    let repoDir = tempDir.appendingPathComponent("repo", isDirectory: true)
+    try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+    let initProc = Process()
+    initProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    initProc.arguments = ["git", "init", "-q", repoDir.path]
+    try initProc.run()
+    initProc.waitUntilExit()
+
+    try Data("a".utf8).write(to: repoDir.appendingPathComponent("Auth.swift"))
+    try Data("b".utf8).write(to: repoDir.appendingPathComponent("Tests.swift"))
+    let summary = SystemGitInspector().shortChangedFilesSummary(directory: repoDir.path)
+    #expect(summary == "2 changed: Auth.swift, Tests.swift")
+}
+
+@Test func handoffAndCollisionCommandsDefeatShellInjectionAndIncludeCustomLabelAndAvailableAgents() async throws {
+    struct EmptyGitInspector: GitDiffInspecting {
+        func inspect(directory: String) -> (statusShort: [String], diffStat: [String]) { ([], []) }
+    }
+
+    let store = SessionStore()
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+    let nastyDir = "/tmp/my $(id) 'bob' repo"
+    let nastyBranch = "feat/$(whoami);echo-pwn/../../escape"
+
+    await store.apply(SessionEvent(
+        eventId: "sec-1", provider: .claudeCode, sessionId: "s-sec-1", launchId: "l-sec-1",
+        kind: .toolStarted, timestamp: t0, workingDirectory: nastyDir,
+        projectName: "my $(id) repo", gitBranch: nastyBranch, gitCheckoutRoot: nastyDir,
+        activityHint: .editingFiles(count: 1), editedFileCount: 1
+    ))
+    await store.apply(SessionEvent(
+        eventId: "sec-2", provider: .antigravity, sessionId: "s-sec-2", launchId: "l-sec-2",
+        kind: .sessionStart, timestamp: t0.addingTimeInterval(1), workingDirectory: nastyDir,
+        projectName: "my $(id) repo", gitBranch: nastyBranch, gitCheckoutRoot: nastyDir
+    ))
+    await store.setCustomLabel(sessionId: "l-sec-1", label: "refund webhook")
+
+    let snap = try #require(await store.snapshot().sessions.first { $0.id == "l-sec-1" })
+    let rec = try #require(snap.collisionWarning?.recommendation)
+    #expect(!rec.contains("$("))
+    #expect(!rec.contains(";"))
+    #expect(!rec.contains("`"))
+    #expect(!rec.contains("..escape"))
+    #expect(rec == "git worktree add ../my-id-repo-feat-whoami-echo-pwn-escape-wt -b feat-whoami-echo-pwn-escape-wt")
+
+    // Handoff prefers installed agent (.antigravity) when Codex is not installed, includes customLabel, and POSIX-quotes cwd.
+    let brief = HandoffBuilder(gitInspector: EmptyGitInspector()).build(
+        from: snap,
+        availableAgents: [.claudeCode, .antigravity]
+    )
+    #expect(brief.targetProvider == .antigravity)
+    #expect(brief.customLabel == "refund webhook")
+    #expect(brief.markdownBrief.contains("- **Task:** refund webhook"))
+    #expect(brief.suggestedLaunchCommand == "cd '/tmp/my $(id) '\\''bob'\\'' repo' && agy")
+
+    let encoded = try JSONEncoder().encode(brief)
+    let decoded = try JSONDecoder().decode(SessionHandoffBrief.self, from: encoded)
+    #expect(decoded.customLabel == "refund webhook")
+
+    // When only Claude Code is installed, handoff falls back to Claude Code instead of uninstalled Codex.
+    let claudeOnly = HandoffBuilder(gitInspector: EmptyGitInspector()).build(
+        from: snap,
+        availableAgents: [.claudeCode]
+    )
+    #expect(claudeOnly.targetProvider == .claudeCode)
+
+    // Leading-dash path gets `cd --` and POSIX single quotes.
+    let dashSession = SessionSnapshot(
+        id: "l-dash", characterSlot: 0, characterId: "pip", provider: .claudeCode,
+        sessionId: "s-dash", launchId: "l-dash", projectName: "-weird",
+        workingDirectory: "-weird dir", terminal: nil, terminalApp: nil, process: nil,
+        connectionState: .connected, state: .idle, animationState: .idle,
+        activityLabel: "Idle", digestSummary: "Idle", pendingRequests: [],
+        activeSubagentCount: 0, milestones: [], revision: 1, lastSeenRevision: 1,
+        focusAvailable: false, lastUpdatedAt: t0
+    )
+    let dashBrief = HandoffBuilder(gitInspector: EmptyGitInspector()).build(from: dashSession, targetProvider: .codex)
+    #expect(dashBrief.suggestedLaunchCommand == "cd -- '-weird dir' && codex")
+}
+
+@Test func systemGitInspectorHandlesLargeOutputAbove64KBWithoutDeadlocking() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("perch-biggit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+    let initProc = Process()
+    initProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    initProc.arguments = ["git", "init", "-q", tempDir.path]
+    initProc.standardOutput = FileHandle.nullDevice
+    initProc.standardError = FileHandle.nullDevice
+    try initProc.run()
+    initProc.waitUntilExit()
+
+    // Create 1,200 untracked files at the repo root with ~80-byte names so `git status --short/--porcelain`
+    // emits >96KB (>64KB OS pipe buffer) rather than collapsing an untracked directory into 1 line.
+    for idx in 0..<1200 {
+        let name = String(format: "long_generated_source_file_name_for_pipe_drain_buffer_stress_test_%04d.txt", idx)
+        _ = FileManager.default.createFile(atPath: tempDir.appendingPathComponent(name).path, contents: Data())
+    }
+
+    let inspector = SystemGitInspector()
+    let inspected = inspector.inspect(directory: tempDir.path)
+    #expect(inspected.statusShort.count == 20)
+    let summary = try #require(inspector.shortChangedFilesSummary(directory: tempDir.path))
+    #expect(summary.contains("20 changed:"))
+}
+
+@Test func workflowInsightsFixesPeakConcurrencyClaudeToolApprovalWaitAndRecommendationCopy() {
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+    // 1. Six concurrent live sessions (started 1s apart, none ended) must report peak 6 concurrent.
+    var liveEvents: [SessionEvent] = []
+    for idx in 0..<6 {
+        liveEvents.append(SessionEvent(
+            eventId: "live-\(idx)",
+            provider: .claudeCode,
+            sessionId: "s-\(idx)",
+            launchId: "l-\(idx)",
+            kind: .sessionStart,
+            timestamp: t0.addingTimeInterval(Double(idx)),
+            workingDirectory: "/work/repo-\(idx)"
+        ))
+    }
+    let liveReport = WorkflowInsightsAnalyzer.analyze(events: liveEvents)
+    #expect(liveReport.totalSessions == 6)
+    #expect(liveReport.peakConcurrentSessions == 6)
+    // With 0 completed turns, must NOT falsely say "all edited turns were verified".
+    #expect(!liveReport.recommendations.joined(separator: " ").contains("all edited turns were verified"))
+
+    // 2. Claude PermissionRequest resolved by matching PostToolUse (`toolFinished`) after 12s,
+    //    even when `turnCompleted` arrives 120s later.
+    let claudeEvents: [SessionEvent] = [
+        SessionEvent(eventId: "c1", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .sessionStart, timestamp: t0, workingDirectory: "/work/api"),
+        SessionEvent(eventId: "c2", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .toolStarted, timestamp: t0.addingTimeInterval(1), toolId: "edit-1", activityHint: .editingFiles(count: 1), editedFileCount: 1),
+        SessionEvent(eventId: "c3", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .approvalRequested, timestamp: t0.addingTimeInterval(10), requestId: "tool-bash-1"),
+        SessionEvent(eventId: "c4", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .toolFinished, timestamp: t0.addingTimeInterval(22), toolId: "tool-bash-1"),
+        SessionEvent(eventId: "c5", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .turnCompleted, timestamp: t0.addingTimeInterval(140)),
+        SessionEvent(eventId: "c6", provider: .claudeCode, sessionId: "sc", launchId: "lc", kind: .sessionEnded, timestamp: t0.addingTimeInterval(141))
+    ]
+    let claudeReport = WorkflowInsightsAnalyzer.analyze(events: claudeEvents)
+    #expect(claudeReport.resolvedApprovalsCount == 1)
+    #expect(claudeReport.averageApprovalWaitSeconds == 12.0)
+    #expect(claudeReport.maxApprovalWaitSeconds == 12.0)
+    // Verify CLI hint uses `perch connect --verify-before-stop` (NOT `perch hook --verify-before-stop`).
+    let recs = claudeReport.recommendations.joined(separator: "\n")
+    #expect(recs.contains("perch connect --verify-before-stop"))
+    #expect(!recs.contains("perch hook --verify-before-stop"))
+
+    // 3. Pending approval with 0 completed turns mentions pending approvals honestly.
+    let pendingOnlyEvents: [SessionEvent] = [
+        SessionEvent(eventId: "p1", provider: .claudeCode, sessionId: "sp", launchId: "lp", kind: .sessionStart, timestamp: t0, workingDirectory: "/work/api"),
+        SessionEvent(eventId: "p2", provider: .claudeCode, sessionId: "sp", launchId: "lp", kind: .approvalRequested, timestamp: t0.addingTimeInterval(2), requestId: "req-open")
+    ]
+    let pendingReport = WorkflowInsightsAnalyzer.analyze(events: pendingOnlyEvents)
+    #expect(pendingReport.recommendations.joined(separator: " ").contains("pending"))
+    #expect(!pendingReport.recommendations.joined(separator: " ").contains("all edited turns were verified"))
+}
+
+@Test func localEventJournalAtomicPrivateWritesEnforce0600AndLeaveNoTempFiles() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("perch-priv-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let journal = LocalEventJournal(directoryURL: dir)
+    let ev = SessionEvent(
+        eventId: "priv-1",
+        provider: .claudeCode,
+        sessionId: "s-priv",
+        launchId: "l-priv",
+        kind: .sessionStart,
+        timestamp: Date(timeIntervalSince1970: 1_760_000_000)
+    )
+    try journal.append(ev)
+    try journal.compact()
+    journal.recordFocusCursor(sessionId: "l-priv", revision: 7)
+    journal.recordSessionLabel(sessionId: "l-priv", label: "security audit")
+
+    let fm = FileManager.default
+    let dirPerms = ((try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+    #expect(dirPerms == 0o700)
+
+    for url in [journal.eventsFileURL, journal.focusCursorsFileURL, journal.sessionLabelsFileURL] {
+        let perms = ((try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        #expect(perms == 0o600)
+    }
+
+    let contents = try fm.contentsOfDirectory(atPath: dir.path)
+    #expect(!contents.contains(where: { $0.contains(".tmp.") }))
+    #expect(journal.loadEvents().count == 1)
+    #expect(journal.loadFocusCursors()["l-priv"] == 7)
+    #expect(journal.loadSessionLabels()["l-priv"] == "security audit")
+}
+
+
+
 
 

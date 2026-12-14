@@ -10,6 +10,7 @@ public struct SessionHandoffBrief: Codable, Equatable, Sendable {
     public let sourceProvider: SessionCandidate.Agent
     public let targetProvider: SessionCandidate.Agent
     public let projectName: String
+    public let customLabel: String?
     public let workingDirectory: String?
     public let gitBranch: String?
     public let isGitWorktree: Bool
@@ -31,6 +32,7 @@ public struct SessionHandoffBrief: Codable, Equatable, Sendable {
         sourceProvider: SessionCandidate.Agent,
         targetProvider: SessionCandidate.Agent,
         projectName: String,
+        customLabel: String? = nil,
         workingDirectory: String?,
         gitBranch: String?,
         isGitWorktree: Bool,
@@ -51,6 +53,7 @@ public struct SessionHandoffBrief: Codable, Equatable, Sendable {
         self.sourceProvider = sourceProvider
         self.targetProvider = targetProvider
         self.projectName = projectName
+        self.customLabel = customLabel
         self.workingDirectory = workingDirectory
         self.gitBranch = gitBranch
         self.isGitWorktree = isGitWorktree
@@ -84,18 +87,42 @@ public struct SystemGitInspector: GitDiffInspecting {
         return (status, diff)
     }
 
+    /// Returns a compact, privacy-safe summary of modified/untracked filenames in `directory`
+    /// (e.g., `"2 changed: Auth.swift, Tests.swift"`), storing zero code or prompt content.
+    public func shortChangedFilesSummary(directory: String) -> String? {
+        guard GitContext.resolve(workingDirectory: directory) != nil else { return nil }
+        let lines = runGit(in: directory, args: ["status", "--porcelain"])
+        guard !lines.isEmpty else { return nil }
+
+        let basenames: [String] = lines.compactMap { raw in
+            let trimmed = raw.count > 3 ? String(raw.dropFirst(3)).trimmingCharacters(in: .whitespaces) : raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            // Handle renames (`old -> new`) cleanly
+            let target = trimmed.components(separatedBy: " -> ").last ?? trimmed
+            let cleaned = target.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let name = URL(fileURLWithPath: cleaned).lastPathComponent
+            return name.isEmpty ? nil : name
+        }
+        guard !basenames.isEmpty else { return nil }
+        let preview = basenames.prefix(3).joined(separator: ", ")
+        let overflow = basenames.count > 3 ? " +\(basenames.count - 3)" : ""
+        return "\(basenames.count) changed: \(preview)\(overflow)"
+    }
+
     private func runGit(in directory: String, args: [String]) -> [String] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.arguments = ["git", "-C", directory] + args
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        defer { try? pipe.fileHandleForReading.close() }
         do {
             try proc.run()
+            // Drain stdout BEFORE waitUntilExit() to prevent 64KB OS pipe buffer deadlocks in large repos.
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return [] }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let text = String(decoding: data, as: UTF8.self)
             return text
                 .split(separator: "\n", omittingEmptySubsequences: true)
@@ -114,11 +141,72 @@ public struct HandoffBuilder: Sendable {
         self.gitInspector = gitInspector
     }
 
+    /// Quotes an arbitrary argument safely for POSIX sh/bash/zsh.
+    /// Strict bare-safe tokens matching `[A-Za-z0-9._/-]+` (not starting with `-`) remain unquoted
+    /// for readability; everything else (spaces, `$()`, backticks, quotes, `;`, control chars, etc.)
+    /// is wrapped in strict POSIX single quotes (`'...'` with `'` escaped as `'\''`).
+    public static func posixShellQuote(_ value: String) -> String {
+        guard !value.isEmpty else { return "''" }
+        let isBareSafe = !value.hasPrefix("-") && value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
+                || scalar == "." || scalar == "_" || scalar == "/" || scalar == "-"
+        }
+        if isBareSafe {
+            return value
+        }
+        let escaped = value.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
+    }
+
+    /// Sanitizes an untrusted project or branch name into a safe worktree/branch slug
+    /// containing only `[A-Za-z0-9._-]`, with no path traversal (`..`) or leading `.`/`-`.
+    public static func sanitizeWorktreeSlug(_ raw: String, fallback: String) -> String {
+        var result = ""
+        var lastWasDash = false
+        for scalar in raw.unicodeScalars {
+            let allowed = (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar == "." || scalar == "_" || scalar == "-"
+            if allowed {
+                result.unicodeScalars.append(scalar)
+                lastWasDash = (scalar == "-")
+            } else if !lastWasDash {
+                result.append("-")
+                lastWasDash = true
+            }
+        }
+        while result.contains("..") {
+            result = result.replacingOccurrences(of: "..", with: "-")
+        }
+        while result.contains("--") {
+            result = result.replacingOccurrences(of: "--", with: "-")
+        }
+        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    /// Builds a shell-safe `git worktree add` command from project and branch names.
+    public static func worktreeCommand(projectName: String, branch: String?, suffix: String) -> String {
+        let safeProject = sanitizeWorktreeSlug(projectName, fallback: "repo")
+        let safeBranch = sanitizeWorktreeSlug(branch ?? "agent", fallback: "agent")
+        let safeSuffix = sanitizeWorktreeSlug(suffix, fallback: "wt")
+        let dirArg = posixShellQuote("../\(safeProject)-\(safeBranch)-\(safeSuffix)")
+        let branchArg = posixShellQuote("\(safeBranch)-\(safeSuffix)")
+        return "git worktree add \(dirArg) -b \(branchArg)"
+    }
+
     public func build(
         from session: SessionSnapshot,
-        targetProvider: SessionCandidate.Agent? = nil
+        targetProvider: SessionCandidate.Agent? = nil,
+        availableAgents: [SessionCandidate.Agent]? = nil
     ) -> SessionHandoffBrief {
-        let target = targetProvider ?? Self.defaultAlternateProvider(from: session.provider)
+        let target = targetProvider ?? Self.defaultAlternateProvider(
+            from: session.provider,
+            availableAgents: availableAgents
+        )
         let gitContext = GitContext.resolve(workingDirectory: session.workingDirectory)
         let branch = session.gitBranch ?? gitContext?.branch
         let isWorktree = gitContext?.isWorktree ?? false
@@ -135,22 +223,26 @@ public struct HandoffBuilder: Sendable {
 
         let launchCommand: String
         let cwdDisplay = session.workingDirectory ?? "."
-        let quotedCwd = cwdDisplay.contains(" ") ? "\"\(cwdDisplay)\"" : cwdDisplay
+        let quotedCwd = Self.posixShellQuote(cwdDisplay)
+        let cdPrefix = cwdDisplay.hasPrefix("-") ? "cd -- \(quotedCwd)" : "cd \(quotedCwd)"
         switch target {
         case .claudeCode:
-            launchCommand = "cd \(quotedCwd) && claude"
+            launchCommand = "\(cdPrefix) && claude"
         case .codex:
-            launchCommand = "cd \(quotedCwd) && codex"
+            launchCommand = "\(cdPrefix) && codex"
         case .antigravity:
-            launchCommand = "cd \(quotedCwd) && agy"
+            launchCommand = "\(cdPrefix) && agy"
         }
 
         let worktreeCmd: String?
         if let collision = session.collisionWarning {
             worktreeCmd = collision.recommendation
         } else if gitContext != nil {
-            let safeBranch = (branch ?? "handoff").replacingOccurrences(of: "/", with: "-")
-            worktreeCmd = "git worktree add ../\(session.projectName)-\(safeBranch)-review -b \(safeBranch)-review"
+            worktreeCmd = Self.worktreeCommand(
+                projectName: session.projectName,
+                branch: branch ?? "handoff",
+                suffix: "review"
+            )
         } else {
             worktreeCmd = nil
         }
@@ -159,6 +251,9 @@ public struct HandoffBuilder: Sendable {
         let branchSuffix = branch.map { " (@\($0)\(isWorktree ? ", worktree" : ""))" } ?? ""
         md.append("## Handoff: \(session.projectName)\(branchSuffix)")
         md.append("- **From:** \(session.provider.displayName) (\(charName)) -> **To:** \(target.displayName)")
+        if let label = session.customLabel, !label.isEmpty {
+            md.append("- **Task:** \(label)")
+        }
         if let cwd = session.workingDirectory {
             md.append("- **Directory:** `\(cwd)`")
         }
@@ -198,6 +293,7 @@ public struct HandoffBuilder: Sendable {
             sourceProvider: session.provider,
             targetProvider: target,
             projectName: session.projectName,
+            customLabel: session.customLabel,
             workingDirectory: session.workingDirectory,
             gitBranch: branch,
             isGitWorktree: isWorktree,
@@ -215,12 +311,29 @@ public struct HandoffBuilder: Sendable {
         )
     }
 
-    private static func defaultAlternateProvider(from source: SessionCandidate.Agent) -> SessionCandidate.Agent {
+    private static func defaultAlternateProvider(
+        from source: SessionCandidate.Agent,
+        availableAgents: [SessionCandidate.Agent]?
+    ) -> SessionCandidate.Agent {
+        let preferredAlternates: [SessionCandidate.Agent]
         switch source {
-        case .claudeCode: return .codex
-        case .codex: return .claudeCode
-        case .antigravity: return .claudeCode
+        case .claudeCode:
+            preferredAlternates = [.codex, .antigravity]
+        case .codex:
+            preferredAlternates = [.claudeCode, .antigravity]
+        case .antigravity:
+            preferredAlternates = [.claudeCode, .codex]
         }
+
+        if let availableAgents, !availableAgents.isEmpty {
+            if let installedAlternate = preferredAlternates.first(where: { availableAgents.contains($0) }) {
+                return installedAlternate
+            }
+            if availableAgents.contains(source) {
+                return source
+            }
+        }
+        return preferredAlternates[0]
     }
 
     private static func displayCharacterName(_ id: String) -> String {

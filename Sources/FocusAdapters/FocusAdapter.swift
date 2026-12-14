@@ -73,14 +73,38 @@ public struct ProcessCommandRunner: CommandRunner {
         process.standardError = stderrPipe
 
         try process.run()
+
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() so >64KB output on either
+        // stream can never fill the OS pipe buffer and deadlock the child process.
+        final class PipeDrainBox: @unchecked Sendable {
+            let handle: FileHandle
+            var data = Data()
+            init(handle: FileHandle) { self.handle = handle }
+        }
+
+        let outBox = PipeDrainBox(handle: stdoutPipe.fileHandleForReading)
+        let errBox = PipeDrainBox(handle: stderrPipe.fileHandleForReading)
+        let group = DispatchGroup()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outBox.handle.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errBox.handle.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.wait()
         process.waitUntilExit()
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         return CommandExecutionResult(
             exitCode: process.terminationStatus,
-            stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errData, as: UTF8.self)
+            stdout: String(decoding: outBox.data, as: UTF8.self),
+            stderr: String(decoding: errBox.data, as: UTF8.self)
         )
     }
 }
