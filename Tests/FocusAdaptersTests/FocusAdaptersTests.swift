@@ -256,4 +256,137 @@ private final class SequencedCommandRunner: CommandRunner, @unchecked Sendable {
     })
 }
 
+@Test func processCommandRunnerDrainsLargeStdoutAndStderrWithoutDeadlocking() throws {
+    let runner = ProcessCommandRunner()
+    // Emit >128KB to BOTH stdout and stderr concurrently to exceed typical 16KB-64KB OS pipe buffers.
+    let result = try runner.run(
+        executable: "/bin/sh",
+        arguments: ["-c", "python3 -c 'import sys; sys.stdout.write(\"O\"*150000); sys.stdout.flush(); sys.stderr.write(\"E\"*150000); sys.stderr.flush()'"]
+    )
+    #expect(result.exitCode == 0)
+    #expect(result.stdout.count == 150_000)
+    #expect(result.stderr.count == 150_000)
+}
+
+@Test func appleScriptAdaptersGuardRunningAppsAndEscapeControlCharacters() {
+    let terminalRunner = SequencedCommandRunner { _ in
+        .init(exitCode: 0, stdout: "NOT_RUNNING\n", stderr: "")
+    }
+    let termTarget = FocusTarget(agent: .claudeCode, terminal: "/dev/ttys004", terminalApp: .appleTerminal)
+    let termOutcome = AppleTerminalFocusAdapter(runner: terminalRunner, isMacOS: true).focus(target: termTarget)
+    if case let .unavailable(reason) = termOutcome {
+        #expect(reason.contains("not currently running"))
+    } else {
+        Issue.record("Expected unavailable when Apple Terminal is not running")
+    }
+    let termScript = terminalRunner.recordedCalls.first?.last ?? ""
+    #expect(termScript.contains(#"if application "Terminal" is running then"#))
+
+    let itermRunner = SequencedCommandRunner { _ in
+        .init(exitCode: 0, stdout: "NOT_RUNNING\n", stderr: "")
+    }
+    let itermTarget = FocusTarget(agent: .claudeCode, terminal: "/dev/ttys005", terminalApp: .iTerm2)
+    let itermOutcome = ITerm2FocusAdapter(runner: itermRunner, isMacOS: true).focus(target: itermTarget)
+    if case let .unavailable(reason) = itermOutcome {
+        #expect(reason.contains("not currently running"))
+    } else {
+        Issue.record("Expected unavailable when iTerm2 is not running")
+    }
+    let itermScript = itermRunner.recordedCalls.first?.last ?? ""
+    #expect(itermScript.contains(#"if application "iTerm2" is running then"#))
+
+    // EditorFocusAdapter must escape \r and \n in workspaceName so no raw newline breaks AppleScript literals.
+    let editorRunner = SequencedCommandRunner { _ in
+        .init(exitCode: 0, stdout: "NOT_FOUND\n", stderr: "")
+    }
+    let trickyTarget = FocusTarget(
+        agent: .antigravity,
+        terminalApp: .antigravityIDE,
+        workingDirectory: "/tmp/repo\nwith\rcrlf"
+    )
+    _ = EditorFocusAdapter(runner: editorRunner, isMacOS: true).focus(target: trickyTarget)
+    let editorScript = editorRunner.recordedCalls.first?.last ?? ""
+    #expect(editorScript.contains(#"repo\nwith\rcrlf"#))
+    #expect(!editorScript.contains("repo\nwith"))
+}
+
+@Test func wezTermAndKittyActivateMacOSAppsAndTmuxMultiClientChainsToWezTermAndKitty() {
+    // 1. WezTerm activates macOS app with is-running guard
+    let wezJSON = #"[{"pane_id":21,"tty_name":"/dev/ttys021"}]"#
+    let wezRunner = SequencedCommandRunner { args in
+        if args == ["cli", "list", "--format", "json"] {
+            return .init(exitCode: 0, stdout: wezJSON, stderr: "")
+        }
+        return .init(exitCode: 0, stdout: "", stderr: "")
+    }
+    let wezAdapter = WezTermFocusAdapter(runner: wezRunner, weztermExecutable: "/usr/bin/wezterm", isMacOS: true)
+    let wezOutcome = wezAdapter.focus(target: FocusTarget(agent: .claudeCode, terminal: "/dev/ttys021", terminalApp: .wezterm))
+    #expect(wezOutcome == .focused(destination: "WezTerm (pane 21, /dev/ttys021)"))
+    #expect(wezRunner.recordedCalls.contains { call in
+        call.first == "/usr/bin/osascript" && (call.last?.contains(#"if application "WezTerm" is running then"#) == true)
+    })
+
+    // 2. Kitty activates macOS app with is-running guard
+    let kittyJSON = #"[{"id":1,"tabs":[{"id":2,"windows":[{"id":88,"pid":200,"cwd":"/work/app","foreground_processes":[{"pid":9001}]}]}]}]"#
+    let kittyRunner = SequencedCommandRunner { args in
+        if args == ["@", "ls"] {
+            return .init(exitCode: 0, stdout: kittyJSON, stderr: "")
+        }
+        return .init(exitCode: 0, stdout: "", stderr: "")
+    }
+    let kittyAdapter = KittyFocusAdapter(runner: kittyRunner, kittyExecutable: "/usr/bin/kitty", isMacOS: true)
+    let kittyOutcome = kittyAdapter.focus(target: FocusTarget(
+        agent: .codex,
+        process: .init(pid: 9001, startSeconds: 100, startMicroseconds: 0),
+        terminal: "/dev/ttys022",
+        terminalApp: .kitty,
+        workingDirectory: "/work/app"
+    ))
+    #expect(kittyOutcome == .focused(destination: "kitty (window 88)"))
+    #expect(kittyRunner.recordedCalls.contains { call in
+        call.first == "/usr/bin/osascript" && (call.last?.contains(#"if application "kitty" is running then"#) == true)
+    })
+
+    // 3. Multi-client tmux (2 clients on target session): chooses most recently active client and chains to WezTerm!
+    let multiSameSessionRunner = SequencedCommandRunner { args in
+        if args.contains("list-panes") {
+            return .init(exitCode: 0, stdout: "/dev/pts/10\tdev\t0\t%7\n", stderr: "")
+        }
+        if args.contains("list-clients") {
+            return .init(exitCode: 0, stdout: "/dev/ttys010\tdev\t1700000100\t4001\n/dev/ttys021\tdev\t1700000900\t4002\n", stderr: "")
+        }
+        return .init(exitCode: 0, stdout: "", stderr: "")
+    }
+    let tmuxMultiSame = TmuxFocusAdapter(
+        runner: multiSameSessionRunner,
+        tmuxExecutable: "/usr/bin/tmux",
+        tmuxSocket: nil,
+        outerHostAdapters: [wezAdapter]
+    )
+    let multiSameOutcome = tmuxMultiSame.focus(target: FocusTarget(agent: .claudeCode, terminal: "/dev/pts/10", terminalApp: .tmux))
+    #expect(multiSameOutcome == .focused(destination: "tmux (dev:0 %7) → WezTerm (pane 21, /dev/ttys021)"))
+
+    // 4. Multi-client tmux (2 clients on OTHER sessions, target detached): switches most recent client and chains to Kitty via client_pid!
+    let multiDetachedRunner = SequencedCommandRunner { args in
+        if args.contains("list-panes") {
+            return .init(exitCode: 0, stdout: "/dev/pts/11\tbg-sess\t1\t%9\n", stderr: "")
+        }
+        if args.contains("list-clients") {
+            return .init(exitCode: 0, stdout: "/dev/ttys030\tmain\t1700000100\t8001\n/dev/ttys031\tops\t1700000999\t9001\n", stderr: "")
+        }
+        return .init(exitCode: 0, stdout: "", stderr: "")
+    }
+    let tmuxMultiDetached = TmuxFocusAdapter(
+        runner: multiDetachedRunner,
+        tmuxExecutable: "/usr/bin/tmux",
+        tmuxSocket: nil,
+        outerHostAdapters: [kittyAdapter]
+    )
+    let multiDetachedOutcome = tmuxMultiDetached.focus(target: FocusTarget(agent: .codex, terminal: "/dev/pts/11", terminalApp: .tmux))
+    #expect(multiDetachedOutcome == .focused(destination: "tmux (bg-sess:1 %9) → kitty (window 88)"))
+    #expect(multiDetachedRunner.recordedCalls.contains {
+        $0 == ["/usr/bin/tmux", "switch-client", "-c", "/dev/ttys031", "-t", "bg-sess"]
+    })
+}
+
 

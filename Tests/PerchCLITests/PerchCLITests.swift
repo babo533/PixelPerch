@@ -358,5 +358,181 @@ private struct MockFocusAdapter: FocusAdapter {
     #expect(singleInsights.stdout.contains("1 turn, 1 approval, 0 loops"))
 }
 
+@Test func cliSupportsCodexNotifyChainingAndSessionLabeling() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-cli-ux-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    let codexURL = codexDir.appendingPathComponent("config.toml")
+    try Data("model = \"o3\"\nnotify = [\"/usr/bin/true\"]\n".utf8).write(to: codexURL)
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        environment: env
+    )
+
+    // 1. Default connect refuses safely, --chain connects and preserves original
+    let refused = await cli.run(arguments: ["connect", "codex"])
+    #expect(refused.exitCode == 1)
+    #expect(refused.stderr.contains("--chain"))
+
+    let chained = await cli.run(arguments: ["connect", "codex", "--chain"])
+    #expect(chained.exitCode == 0)
+    #expect(chained.stdout.contains("existing Codex notify preserved"))
+
+    let disconnected = await cli.run(arguments: ["disconnect", "codex"])
+    #expect(disconnected.exitCode == 0)
+    #expect(try String(contentsOf: codexURL, encoding: .utf8).contains("notify = [\"/usr/bin/true\"]"))
+
+    // 2. Pin and clear a local session label
+    let startPayload = Data(#"{"hook_event_name":"SessionStart","session_id":"s-lbl","cwd":"/tmp/checkout"}"#.utf8)
+    _ = await cli.run(arguments: ["hook", "--provider", "claude-code"], stdinData: startPayload)
+
+    let pinRes = await cli.run(arguments: ["label", "checkout", "Stripe", "rounding", "fix"])
+    #expect(pinRes.exitCode == 0)
+    #expect(pinRes.stdout.contains("Stripe rounding fix"))
+
+    let statusWithLabel = await cli.run(arguments: ["status"])
+    #expect(statusWithLabel.exitCode == 0)
+    #expect(statusWithLabel.stdout.contains("\"Stripe rounding fix\""))
+    #expect(statusWithLabel.stdout.contains("idle ("))
+    #expect(!statusWithLabel.stdout.contains("state="))
+
+    let clearRes = await cli.run(arguments: ["label", "checkout", "--clear"])
+    #expect(clearRes.exitCode == 0)
+    let statusCleared = await cli.run(arguments: ["status"])
+    #expect(!statusCleared.stdout.contains("Stripe rounding fix"))
+}
+
+@Test func cliSupportsMultiSessionTargetingFocusFallbackSingleSessionDefaultsAndDoctorChainTip() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("perch-multi-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+    let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+    // Existing Codex notify conflict -> `perch doctor` must recommend `perch connect codex --chain`
+    try Data("model = \"o3\"\nnotify = [\"/usr/bin/true\"]\n".utf8).write(to: codexDir.appendingPathComponent("config.toml"))
+
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+    let coordinator = FocusCoordinator(discovery: nil, adapters: [MockFocusAdapter()])
+    let cli = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        discovery: SessionDiscovery(provider: EmptyProcessProvider()),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        focusCoordinator: coordinator,
+        environment: env
+    )
+
+    // 1. Help copy uses "max 60 chars" (not "3-word") and doctor recommends `--chain`
+    let help = await cli.run(arguments: ["--help"])
+    #expect(help.stdout.contains("max 60 chars"))
+    #expect(!help.stdout.contains("3-word"))
+
+    let doctor = await cli.run(arguments: ["doctor"])
+    #expect(doctor.exitCode == 0)
+    #expect(doctor.stdout.contains("perch connect codex --chain"))
+
+    // 2. Single-session ergonomics: 1-arg `perch label "<note>"`, 0-arg `perch handoff`, 0-arg `perch label --clear`
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+    try journal.append(SessionEvent(
+        eventId: "solo-1", provider: .claudeCode, sessionId: "solo-sess", launchId: "claude:solo-alpha",
+        kind: .sessionStart, timestamp: t0, workingDirectory: "/tmp/payments-api", gitBranch: "feat/apple-pay"
+    ))
+    let soloLabel = await cli.run(arguments: ["label", "Stripe Apple Pay"])
+    #expect(soloLabel.exitCode == 0)
+    #expect(soloLabel.stdout.contains("Stripe Apple Pay"))
+
+    let soloHandoff = await cli.run(arguments: ["handoff"])
+    #expect(soloHandoff.exitCode == 0)
+    #expect(soloHandoff.stdout.contains("## Handoff: payments-api"))
+
+    let soloClear = await cli.run(arguments: ["label", "--clear"])
+    #expect(soloClear.exitCode == 0)
+
+    // 3. Add 5 more sessions (total 6 -> character names wrap/duplicate)
+    // Session #1 (highest priority): awaiting approval, UNFOCUSABLE (no terminal)
+    try journal.append(SessionEvent(
+        eventId: "m-1", provider: .claudeCode, sessionId: "s-unfocus", launchId: "claude:unfocus-0001",
+        kind: .approvalRequested, timestamp: t0.addingTimeInterval(10),
+        workingDirectory: "/tmp/payments-api-wt", gitBranch: "feat/unfocus",
+        requestId: "req-u1", requestLabel: "Awaiting approval"
+    ))
+    // Session #2: awaiting approval, FOCUSABLE (tmux + /dev/ttys002)
+    try journal.append(SessionEvent(
+        eventId: "m-2", provider: .codex, sessionId: "s-focusable", launchId: "codex:focus-0002",
+        kind: .approvalRequested, timestamp: t0.addingTimeInterval(9),
+        terminal: "/dev/ttys002", terminalApp: .tmux,
+        workingDirectory: "/tmp/billing-worker", gitBranch: "feat/webhooks",
+        requestId: "req-f2", requestLabel: "Awaiting command approval"
+    ))
+    for i in 3...5 {
+        try journal.append(SessionEvent(
+            eventId: "m-\(i)", provider: .claudeCode, sessionId: "s-extra-\(i)", launchId: "claude:extra-000\(i)",
+            kind: .sessionStart, timestamp: t0.addingTimeInterval(Double(i)),
+            workingDirectory: "/tmp/payments-api-wt", gitBranch: "feat/branch-\(i)"
+        ))
+    }
+
+    // `perch status` shows #1..#6, unique short IDs, and unified "awaiting approval"
+    let status = await cli.run(arguments: ["status"])
+    #expect(status.exitCode == 0)
+    #expect(status.stdout.contains("#1 "))
+    #expect(status.stdout.contains("#6 "))
+    #expect(status.stdout.contains("id="))
+    #expect(status.stdout.contains("awaiting approval"))
+    #expect(!status.stdout.contains("state=awaiting-approval"))
+
+    // Target #6 unambiguously by `#6`, then target it by customLabel, gitBranch, and session.id prefix!
+    let labelSix = await cli.run(arguments: ["label", "#6", "refund webhook"])
+    #expect(labelSix.exitCode == 0)
+
+    let handoffByLabel = await cli.run(arguments: ["handoff", "refund webhook"])
+    #expect(handoffByLabel.exitCode == 0)
+
+    let handoffByBranch = await cli.run(arguments: ["handoff", "@feat/webhooks"])
+    #expect(handoffByBranch.exitCode == 0)
+    #expect(handoffByBranch.stdout.contains("## Handoff: billing-worker"))
+
+    let focusByPrefix = await cli.run(arguments: ["focus", "codex:focus"])
+    #expect(focusByPrefix.exitCode == 0)
+    #expect(focusByPrefix.stdout.contains("Focused /dev/ttys002"))
+
+    // 4. `perch next` skips unfocusable Session #1 and focuses focusable Session #2!
+    let nextRes = await cli.run(arguments: ["next"])
+    #expect(nextRes.exitCode == 0)
+    #expect(nextRes.stdout.contains("billing-worker"))
+    #expect(nextRes.stdout.contains("Focused /dev/ttys002"))
+    #expect(nextRes.stdout.contains("skipped 1 unfocusable session"))
+
+    // 5. When NO attention sessions are focusable, `perch next` reports clearly with exit 1
+    let unfocusOnlyDir = tempHome.appendingPathComponent("unfocus-only", isDirectory: true)
+    let unfocusJournal = LocalEventJournal(directoryURL: unfocusOnlyDir)
+    try unfocusJournal.append(SessionEvent(
+        eventId: "uo-1", provider: .claudeCode, sessionId: "uo-s1", launchId: "claude:uo-1",
+        kind: .approvalRequested, timestamp: t0, workingDirectory: "/tmp/no-tty-app", requestId: "r1"
+    ))
+    let unfocusCLI = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        discovery: SessionDiscovery(provider: EmptyProcessProvider()),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: unfocusJournal,
+        focusCoordinator: coordinator,
+        environment: env
+    )
+    let unfocusNext = await unfocusCLI.run(arguments: ["next"])
+    #expect(unfocusNext.exitCode == 1)
+    #expect(unfocusNext.stderr.contains("Focus unavailable"))
+}
+
+
 
 

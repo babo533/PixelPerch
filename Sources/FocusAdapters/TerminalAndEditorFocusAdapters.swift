@@ -49,6 +49,9 @@ public struct AppleTerminalFocusAdapter: FocusAdapter {
             if out == "AMBIGUOUS" {
                 return .ambiguous(reason: "Multiple Apple Terminal tabs matched \(tty); left the current window untouched.")
             }
+            if out == "NOT_RUNNING" {
+                return .unavailable(reason: "Apple Terminal is not currently running.")
+            }
             if out == "NOT_FOUND" {
                 return .unavailable(reason: "No open Apple Terminal tab owns \(tty); left the current window untouched.")
             }
@@ -59,31 +62,35 @@ public struct AppleTerminalFocusAdapter: FocusAdapter {
     }
 
     static func appleScript(forTTY tty: String) -> String {
-        let escaped = tty.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = escapeAppleScriptString(tty)
         return """
-        tell application "Terminal"
-            set targetTTY to "\(escaped)"
-            set matches to {}
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if (tty of t) is targetTTY then
-                        set end of matches to {w, t}
-                    end if
+        if application "Terminal" is running then
+            tell application "Terminal"
+                set targetTTY to "\(escaped)"
+                set matches to {}
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        if (tty of t) is targetTTY then
+                            set end of matches to {w, t}
+                        end if
+                    end repeat
                 end repeat
-            end repeat
-            if (count of matches) is 0 then
-                return "NOT_FOUND"
-            else if (count of matches) > 1 then
-                return "AMBIGUOUS"
-            else
-                set matchedWindow to item 1 of item 1 of matches
-                set matchedTab to item 2 of item 1 of matches
-                set selected tab of matchedWindow to matchedTab
-                set index of matchedWindow to 1
-                activate
-                return "FOCUSED:" & targetTTY
-            end if
-        end tell
+                if (count of matches) is 0 then
+                    return "NOT_FOUND"
+                else if (count of matches) > 1 then
+                    return "AMBIGUOUS"
+                else
+                    set matchedWindow to item 1 of item 1 of matches
+                    set matchedTab to item 2 of item 1 of matches
+                    set selected tab of matchedWindow to matchedTab
+                    set index of matchedWindow to 1
+                    activate
+                    return "FOCUSED:" & targetTTY
+                end if
+            end tell
+        else
+            return "NOT_RUNNING"
+        end if
         """
     }
 }
@@ -116,36 +123,7 @@ public struct ITerm2FocusAdapter: FocusAdapter {
             return .unavailable(reason: "No verified TTY device is associated with this session.")
         }
 
-        let escaped = tty.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = """
-        tell application "iTerm2"
-            set targetTTY to "\(escaped)"
-            set matches to {}
-            repeat with w in windows
-                repeat with t in tabs of w
-                    repeat with s in sessions of t
-                        if (tty of s) is targetTTY then
-                            set end of matches to {w, t, s}
-                        end if
-                    end repeat
-                end repeat
-            end repeat
-            if (count of matches) is 0 then
-                return "NOT_FOUND"
-            else if (count of matches) > 1 then
-                return "AMBIGUOUS"
-            else
-                set matchedWindow to item 1 of item 1 of matches
-                set matchedTab to item 2 of item 1 of matches
-                set matchedSession to item 3 of item 1 of matches
-                select matchedWindow
-                select matchedTab
-                select matchedSession
-                activate
-                return "FOCUSED:" & targetTTY
-            end if
-        end tell
-        """
+        let script = Self.appleScript(forTTY: tty)
 
         do {
             let result = try runner.run(executable: "/usr/bin/osascript", arguments: ["-e", script])
@@ -162,10 +140,50 @@ public struct ITerm2FocusAdapter: FocusAdapter {
             if out == "AMBIGUOUS" {
                 return .ambiguous(reason: "Multiple iTerm2 sessions matched \(tty); left the current window untouched.")
             }
+            if out == "NOT_RUNNING" {
+                return .unavailable(reason: "iTerm2 is not currently running.")
+            }
             return .unavailable(reason: "No open iTerm2 session owns \(tty); left the current window untouched.")
         } catch {
             return .unavailable(reason: "Could not invoke osascript: \(error.localizedDescription)")
         }
+    }
+
+    static func appleScript(forTTY tty: String) -> String {
+        let escaped = escapeAppleScriptString(tty)
+        return """
+        if application "iTerm2" is running then
+            tell application "iTerm2"
+                set targetTTY to "\(escaped)"
+                set matches to {}
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        repeat with s in sessions of t
+                            if (tty of s) is targetTTY then
+                                set end of matches to {w, t, s}
+                            end if
+                        end repeat
+                    end repeat
+                end repeat
+                if (count of matches) is 0 then
+                    return "NOT_FOUND"
+                else if (count of matches) > 1 then
+                    return "AMBIGUOUS"
+                else
+                    set matchedWindow to item 1 of item 1 of matches
+                    set matchedTab to item 2 of item 1 of matches
+                    set matchedSession to item 3 of item 1 of matches
+                    select matchedWindow
+                    select matchedTab
+                    select matchedSession
+                    activate
+                    return "FOCUSED:" & targetTTY
+                end if
+            end tell
+        else
+            return "NOT_RUNNING"
+        end if
+        """
     }
 }
 
@@ -204,40 +222,7 @@ public struct EditorFocusAdapter: FocusAdapter {
         }
 
         let processName = Self.macOSProcessName(for: target.terminalApp)
-        let escapedApp = processName
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedWorkspace = workspaceName
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-
-        // Match exact workspace token in System Events window titles for the specific IDE process.
-        // Only raise the window when there is exactly 1 verified match.
-        let script = """
-        tell application "System Events"
-            if not (exists process "\(escapedApp)") then
-                return "NOT_RUNNING"
-            end if
-            tell process "\(escapedApp)"
-                set matchedWindows to {}
-                repeat with w in windows
-                    set wTitle to name of w
-                    if wTitle is "\(escapedWorkspace)" or wTitle contains "— \(escapedWorkspace)" or wTitle contains "- \(escapedWorkspace)" or wTitle starts with "\(escapedWorkspace) " then
-                        set end of matchedWindows to w
-                    end if
-                end repeat
-                if (count of matchedWindows) is 0 then
-                    return "NOT_FOUND"
-                else if (count of matchedWindows) > 1 then
-                    return "AMBIGUOUS"
-                else
-                    perform action "AXRaise" of item 1 of matchedWindows
-                    set frontmost to true
-                    return "FOCUSED:\(escapedWorkspace)"
-                end if
-            end tell
-        end tell
-        """
+        let script = Self.appleScript(processName: processName, workspaceName: workspaceName)
 
         do {
             let result = try runner.run(executable: "/usr/bin/osascript", arguments: ["-e", script])
@@ -263,6 +248,38 @@ public struct EditorFocusAdapter: FocusAdapter {
         }
     }
 
+    static func appleScript(processName: String, workspaceName: String) -> String {
+        let escapedApp = escapeAppleScriptString(processName)
+        let escapedWorkspace = escapeAppleScriptString(workspaceName)
+        // Match exact workspace token in System Events window titles for the specific IDE process.
+        // Only raise the window when there is exactly 1 verified match.
+        return """
+        tell application "System Events"
+            if not (exists process "\(escapedApp)") then
+                return "NOT_RUNNING"
+            end if
+            tell process "\(escapedApp)"
+                set matchedWindows to {}
+                repeat with w in windows
+                    set wTitle to name of w
+                    if wTitle is "\(escapedWorkspace)" or wTitle contains "— \(escapedWorkspace)" or wTitle contains "- \(escapedWorkspace)" or wTitle starts with "\(escapedWorkspace) " then
+                        set end of matchedWindows to w
+                    end if
+                end repeat
+                if (count of matchedWindows) is 0 then
+                    return "NOT_FOUND"
+                else if (count of matchedWindows) > 1 then
+                    return "AMBIGUOUS"
+                else
+                    perform action "AXRaise" of item 1 of matchedWindows
+                    set frontmost to true
+                    return "FOCUSED:\(escapedWorkspace)"
+                end if
+            end tell
+        end tell
+        """
+    }
+
     public static func macOSProcessName(for app: SessionCandidate.TerminalApp) -> String {
         switch app {
         case .antigravityIDE: return "Antigravity"
@@ -272,4 +289,13 @@ public struct EditorFocusAdapter: FocusAdapter {
         default: return app.displayName
         }
     }
+}
+
+func escapeAppleScriptString(_ value: String) -> String {
+    value
+        .replacingOccurrences(of: "\0", with: "")
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+        .replacingOccurrences(of: "\r", with: "\\r")
+        .replacingOccurrences(of: "\n", with: "\\n")
 }

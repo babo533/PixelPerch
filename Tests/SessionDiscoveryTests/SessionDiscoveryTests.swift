@@ -217,6 +217,27 @@ import Testing
     #expect(SessionDiscovery.terminalApp(fromEnvironment: ["TERM_PROGRAM": "vscode"]) == .vscode)
 }
 
+@Test func processPreFilterSkipsNonTTYAndNonCandidateExecutablesWhilePreservingAgentCandidates() {
+    // Non-TTY background processes must never trigger expensive inspection
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/usr/local/bin/claude", terminal: nil))
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper", terminal: nil))
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/usr/local/bin/claude", terminal: "/dev/??"))
+
+    // Non-agent TTY processes (shells, editors, utilities) are also skipped
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/bin/zsh", terminal: "/dev/ttys001"))
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/usr/bin/vim", terminal: "/dev/ttys001"))
+    #expect(!SessionDiscovery.shouldInspectProcessDetails(executablePath: "/opt/homebrew/bin/tmux", terminal: "/dev/ttys001"))
+
+    // All interactive agent executables and JS/TS wrappers on a valid TTY pass through
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/usr/local/bin/claude", terminal: "/dev/ttys001"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/Users/dev/.local/share/claude/versions/2.1.337", terminal: "/dev/ttys001"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/opt/homebrew/bin/codex", terminal: "/dev/ttys002"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex-aarch64-apple-darwin", terminal: "/dev/ttys002"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/opt/antigravity/bin/agy", terminal: "/dev/ttys003"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/opt/homebrew/bin/node", terminal: "/dev/ttys004"))
+    #expect(SessionDiscovery.shouldInspectProcessDetails(executablePath: "/Users/dev/.bun/bin/bun", terminal: "/dev/ttys005"))
+}
+
 private func process(
     _ pid: Int32,
     start: UInt64 = 100,

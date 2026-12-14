@@ -413,6 +413,39 @@ public struct SessionDiscovery: Sendable {
 
     private static let runtimeExecutables: Set<String> = ["node", "nodejs", "bun", "deno"]
 
+    /// Fast pre-filter before running expensive per-process OS inspection (`KERN_PROCARGS2`,
+    /// `PROC_PIDVNODEPATHINFO`, and 10-hop ancestor walks). Matches every executable that
+    /// `classify(executablePath:arguments:)` can recognize without breaking TTY or IDE agents.
+    public static func isPotentialAgentExecutable(_ executablePath: String) -> Bool {
+        let url = URL(fileURLWithPath: executablePath).standardizedFileURL
+        let components = url.pathComponents
+        guard let basename = components.last, !basename.isEmpty else { return false }
+
+        if components.count >= 5 && components.dropLast().suffix(4) == [".local", "share", "claude", "versions"] {
+            return true
+        }
+        if basename == "claude" || basename.hasPrefix("claude-darwin-") || basename.hasPrefix("claude-linux-") {
+            return true
+        }
+        if basename == "codex" || basename.hasPrefix("codex-aarch64-") || basename.hasPrefix("codex-x86_64-") || basename.hasPrefix("codex-darwin-") || basename.hasPrefix("codex-linux-") {
+            return true
+        }
+        if basename == "agy" || basename == "antigravity" {
+            return true
+        }
+        if runtimeExecutables.contains(basename) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns true only when a process has a valid controlling TTY and an executable path
+    /// that could match an interactive coding agent or runtime wrapper.
+    public static func shouldInspectProcessDetails(executablePath: String, terminal: String?) -> Bool {
+        guard let terminal, isValidTerminalPath(terminal) else { return false }
+        return isPotentialAgentExecutable(executablePath)
+    }
+
     private static func classify(executablePath: String, arguments: [String]) -> Classification {
         let url = URL(fileURLWithPath: executablePath).standardizedFileURL
         let components = url.pathComponents

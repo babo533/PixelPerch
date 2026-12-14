@@ -46,6 +46,8 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
     public let approvalGuidance: String
     public let detail: String
     public let verifyBeforeStopEnabled: Bool
+    public let hasExistingNotifyConflict: Bool
+    public let chainedExistingNotify: Bool
 
     public init(
         agent: SessionCandidate.Agent,
@@ -56,7 +58,9 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         expectedHookCount: Int,
         approvalGuidance: String,
         detail: String,
-        verifyBeforeStopEnabled: Bool = false
+        verifyBeforeStopEnabled: Bool = false,
+        hasExistingNotifyConflict: Bool = false,
+        chainedExistingNotify: Bool = false
     ) {
         self.agent = agent
         self.configPath = configPath
@@ -67,6 +71,8 @@ public struct AgentConnectionReport: Codable, Equatable, Sendable {
         self.approvalGuidance = approvalGuidance
         self.detail = detail
         self.verifyBeforeStopEnabled = verifyBeforeStopEnabled
+        self.hasExistingNotifyConflict = hasExistingNotifyConflict
+        self.chainedExistingNotify = chainedExistingNotify
     }
 }
 
@@ -80,6 +86,7 @@ public struct HookConfigManager: Sendable {
         "SessionStart",
         "PreToolUse",
         "PostToolUse",
+        "PostToolUseFailure",
         "Notification",
         "PermissionRequest",
         "Stop",
@@ -118,14 +125,17 @@ public struct HookConfigManager: Sendable {
     ) -> String {
         let fm = FileManager.default
         if let arg0 = arguments.first, !arg0.isEmpty {
-            let basename = URL(fileURLWithPath: arg0).lastPathComponent
-            if basename == "perch" {
-                let candidate = arg0.hasPrefix("/")
-                    ? URL(fileURLWithPath: arg0).standardizedFileURL.path
-                    : URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(arg0).standardizedFileURL.path
-                if fm.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
+            let resolvedArg0 = arg0.hasPrefix("/")
+                ? URL(fileURLWithPath: arg0).standardizedFileURL
+                : URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(arg0).standardizedFileURL
+            let basename = resolvedArg0.lastPathComponent
+            if basename == "perch", fm.isExecutableFile(atPath: resolvedArg0.path) {
+                return resolvedArg0.path
+            }
+            // When launched from PixelPerch.app/Contents/MacOS/PixelPerchApp, prefer the bundled `perch` helper!
+            let siblingPerch = resolvedArg0.deletingLastPathComponent().appendingPathComponent("perch").path
+            if fm.isExecutableFile(atPath: siblingPerch) {
+                return siblingPerch
             }
         }
         if let pathEnv = environment["PATH"] {
@@ -142,7 +152,9 @@ public struct HookConfigManager: Sendable {
         let commonPaths = [
             URL(fileURLWithPath: homePath).appendingPathComponent(".local/bin/perch").path,
             "/opt/homebrew/bin/perch",
-            "/usr/local/bin/perch"
+            "/usr/local/bin/perch",
+            "/Applications/PixelPerch.app/Contents/MacOS/perch",
+            URL(fileURLWithPath: homePath).appendingPathComponent("Applications/PixelPerch.app/Contents/MacOS/perch").path
         ]
         for candidate in commonPaths where fm.isExecutableFile(atPath: candidate) {
             return candidate
@@ -248,7 +260,11 @@ public struct HookConfigManager: Sendable {
         }
     }
 
-    public func connect(_ agent: SessionCandidate.Agent, verifyBeforeStop: Bool? = nil) throws -> AgentConnectionReport {
+    public func connect(
+        _ agent: SessionCandidate.Agent,
+        verifyBeforeStop: Bool? = nil,
+        chainExistingNotify: Bool = false
+    ) throws -> AgentConnectionReport {
         switch agent {
         case .claudeCode:
             try connectClaude(verifyBeforeStop: verifyBeforeStop)
@@ -259,7 +275,7 @@ public struct HookConfigManager: Sendable {
             return report
 
         case .codex:
-            try connectCodex()
+            try connectCodex(chainExistingNotify: chainExistingNotify)
             let report = inspectCodex()
             guard report.status == .connected else {
                 throw HookConfigError.verificationFailed(path: report.configPath, reason: report.detail)
@@ -588,6 +604,7 @@ public struct HookConfigManager: Sendable {
         }
 
         if hasBegin && hasEnd && hasMarker {
+            let isChained = text.contains("chained-notify")
             return AgentConnectionReport(
                 agent: .codex,
                 configPath: url.path,
@@ -596,7 +613,10 @@ public struct HookConfigManager: Sendable {
                 installedHookCount: 1,
                 expectedHookCount: 1,
                 approvalGuidance: guidance,
-                detail: "Connected (Codex notify hook installed; review in `/hooks`)."
+                detail: isChained
+                    ? "Connected (chained with your existing Codex notify hook; review in `/hooks`)."
+                    : "Connected (Codex notify hook installed; review in `/hooks`).",
+                chainedExistingNotify: isChained
             )
         }
 
@@ -609,7 +629,8 @@ public struct HookConfigManager: Sendable {
                 installedHookCount: 0,
                 expectedHookCount: 1,
                 approvalGuidance: guidance,
-                detail: "Not connected (existing custom `notify` hook detected in config.toml; Pixel Perch will not overwrite it)."
+                detail: "Not connected (existing custom `notify` hook detected; run `perch connect codex --chain` to preserve and chain it safely).",
+                hasExistingNotifyConflict: true
             )
         }
 
@@ -625,7 +646,49 @@ public struct HookConfigManager: Sendable {
         )
     }
 
-    private func connectCodex() throws {
+    private struct CodexNotifyBackup: Codable {
+        let originalRawAssignment: String
+        let originalCommand: [String]
+    }
+
+    private var dataDirectoryURL: URL {
+        if let override = environment["PIXEL_PERCH_DATA_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        #if os(macOS)
+        return homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("PixelPerch", isDirectory: true)
+        #else
+        return homeDirectory
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("share", isDirectory: true)
+            .appendingPathComponent("pixel-perch", isDirectory: true)
+        #endif
+    }
+
+    private var codexChainScriptURL: URL {
+        dataDirectoryURL.appendingPathComponent("codex-notify-chain.sh")
+    }
+
+    private var codexNotifyBackupURL: URL {
+        dataDirectoryURL.appendingPathComponent("codex-notify-original.json")
+    }
+
+    private func codexChainedBlock(wrapperPath: String) -> String {
+        let escapedPath = wrapperPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return """
+        \(Self.codexBeginMarker)
+        # \(Self.managedMarker) chained-notify (original notify restored automatically on `perch disconnect codex`)
+        notify = ["\(escapedPath)"]
+        \(Self.codexEndMarker)
+        """
+    }
+
+    private func connectCodex(chainExistingNotify: Bool) throws {
         let url = configPath(for: .codex)
         let snapshot = try readSnapshotIfExists(url: url)
 
@@ -642,13 +705,57 @@ public struct HookConfigManager: Sendable {
             existingText = ""
         }
 
-        // Prevent duplicate root `notify` key corruption!
-        if hasUnmanagedRootKey("notify", in: existingText) {
-            throw HookConfigError.conflictingSetting(
-                path: url.path,
-                key: "notify",
-                guidance: "TOML only allows one root `notify` key. Keep your existing hook by forwarding its payload to `\(helperExecutablePath) hook --provider codex`, or remove the existing `notify` line and re-run `perch connect codex`."
+        // Preserve existing chained wrapper across idempotent reconnects!
+        if existingText.contains("chained-notify"),
+           let backupData = try? Data(contentsOf: codexNotifyBackupURL),
+           let backup = try? JSONDecoder().decode(CodexNotifyBackup.self, from: backupData),
+           !backup.originalCommand.isEmpty {
+            try writeCodexChainScript(originalCommand: backup.originalCommand)
+            let updatedText = try upsertCodexBlock(in: existingText, block: codexChainedBlock(wrapperPath: codexChainScriptURL.path), path: url.path)
+            if let postErr = validateTOML(updatedText) {
+                throw HookConfigError.verificationFailed(path: url.path, reason: "generated TOML failed validation (\(postErr))")
+            }
+            try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+            return
+        }
+
+        // Prevent duplicate root `notify` key corruption — or safely chain when opted in!
+        if let existingNotify = extractUnmanagedRootNotify(in: existingText) {
+            guard chainExistingNotify else {
+                throw HookConfigError.conflictingSetting(
+                    path: url.path,
+                    key: "notify",
+                    guidance: "TOML only allows one root `notify` key. Run `perch connect codex --chain` to preserve your existing hook automatically (reversible via `perch disconnect codex`), or forward its payload to `\(helperExecutablePath) hook --provider codex`."
+                )
+            }
+            guard !existingNotify.commandArgs.isEmpty else {
+                throw HookConfigError.conflictingSetting(
+                    path: url.path,
+                    key: "notify",
+                    guidance: "Existing `notify` setting in config.toml is not a standard TOML string array and could not be chained automatically."
+                )
+            }
+
+            try ensurePrivateDataDirectory()
+            let backup = CodexNotifyBackup(
+                originalRawAssignment: existingNotify.rawText,
+                originalCommand: existingNotify.commandArgs
             )
+            let backupBytes = try JSONEncoder().encode(backup)
+            try atomicWritePrivateFile(to: codexNotifyBackupURL, data: backupBytes, mode: mode_t(0o600))
+
+            try writeCodexChainScript(originalCommand: existingNotify.commandArgs)
+
+            var lines = existingText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let block = codexChainedBlock(wrapperPath: codexChainScriptURL.path)
+            lines.replaceSubrange(existingNotify.lineRange, with: [block])
+            let updatedText = lines.joined(separator: "\n")
+            let normalized = updatedText.hasSuffix("\n") ? updatedText : updatedText + "\n"
+            if let postErr = validateTOML(normalized) {
+                throw HookConfigError.verificationFailed(path: url.path, reason: "generated chained TOML failed validation (\(postErr))")
+            }
+            try atomicWriteCheckingConcurrentEdit(url: url, data: Data(normalized.utf8), original: snapshot)
+            return
         }
 
         let updatedText = try upsertCodexBlock(in: existingText, block: codexManagedBlock(), path: url.path)
@@ -670,9 +777,280 @@ public struct HookConfigManager: Sendable {
             throw HookConfigError.malformedConfig(path: url.path, reason: err)
         }
 
-        let updatedText = try removeCodexBlock(from: existingText, path: url.path)
+        let wasChained = existingText.contains("chained-notify")
+        let restoredOriginal: String?
+        if wasChained,
+           let backupData = try? Data(contentsOf: codexNotifyBackupURL),
+           let backup = try? JSONDecoder().decode(CodexNotifyBackup.self, from: backupData) {
+            restoredOriginal = backup.originalRawAssignment
+        } else {
+            restoredOriginal = nil
+        }
+
+        let updatedText: String
+        if let restoredOriginal,
+           let beginRange = existingText.range(of: Self.codexBeginMarker),
+           let endRange = existingText.range(of: Self.codexEndMarker),
+           beginRange.lowerBound <= endRange.lowerBound {
+            var replaced = existingText
+            replaced.replaceSubrange(beginRange.lowerBound..<endRange.upperBound, with: restoredOriginal)
+            updatedText = replaced.hasSuffix("\n") ? replaced : replaced + "\n"
+        } else {
+            updatedText = try removeCodexBlock(from: existingText, path: url.path)
+        }
+
         guard updatedText != existingText else { return }
+        if let postErr = validateTOML(updatedText) {
+            throw HookConfigError.verificationFailed(path: url.path, reason: "restored TOML failed validation (\(postErr))")
+        }
         try atomicWriteCheckingConcurrentEdit(url: url, data: Data(updatedText.utf8), original: snapshot)
+
+        if wasChained {
+            try? FileManager.default.removeItem(at: codexChainScriptURL)
+            try? FileManager.default.removeItem(at: codexNotifyBackupURL)
+        }
+    }
+
+    private func ensurePrivateDataDirectory() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dataDirectoryURL.path) {
+            try fm.createDirectory(
+                at: dataDirectoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+            )
+        } else {
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: dataDirectoryURL.path)
+        }
+    }
+
+    private func writeCodexChainScript(originalCommand: [String]) throws {
+        try ensurePrivateDataDirectory()
+        let quotedOriginal = originalCommand.map(Self.shellQuote).joined(separator: " ")
+        let quotedHelper = Self.shellQuote(helperExecutablePath)
+        let script = """
+        #!/usr/bin/env bash
+        # pixel-perch-codex-chain-v1
+        # Preserves your existing Codex notify hook while forwarding allowlisted metadata to Pixel Perch.
+        status=0
+        \(quotedOriginal) "$@" || status=$?
+        if [ "$#" -gt 0 ]; then
+          printf '%s' "$1" | \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) >/dev/null 2>&1 || true
+        else
+          \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) >/dev/null 2>&1 || true
+        fi
+        exit "$status"
+        """ + "\n"
+        try atomicWritePrivateFile(to: codexChainScriptURL, data: Data(script.utf8), mode: mode_t(0o700))
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func extractUnmanagedRootNotify(in text: String) -> (lineRange: Range<Int>, rawText: String, commandArgs: [String])? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var insideManagedBlock = false
+        var insideRootTable = true
+        var bracketDepth = 0
+
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed == Self.codexBeginMarker {
+                insideManagedBlock = true
+                idx += 1
+                continue
+            }
+            if trimmed == Self.codexEndMarker {
+                insideManagedBlock = false
+                idx += 1
+                continue
+            }
+            if insideManagedBlock || trimmed.isEmpty || trimmed.hasPrefix("#") {
+                idx += 1
+                continue
+            }
+            if bracketDepth == 0 && trimmed.hasPrefix("[") {
+                insideRootTable = false
+                idx += 1
+                continue
+            }
+
+            if insideRootTable && bracketDepth == 0, let eqIdx = trimmed.firstIndex(of: "=") {
+                let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+                if key == "notify" || key == "\"notify\"" || key == "'notify'" {
+                    let startIdx = idx
+                    var endIdx = idx
+                    var depth = netBracketDelta(in: trimmed)
+                    while depth > 0 && endIdx + 1 < lines.count {
+                        endIdx += 1
+                        depth = max(0, depth + netBracketDelta(in: lines[endIdx]))
+                    }
+                    let slice = lines[startIdx...endIdx]
+                    let rawText = slice.joined(separator: "\n")
+                    let rhs: String
+                    if let fullEq = rawText.firstIndex(of: "=") {
+                        rhs = String(rawText[rawText.index(after: fullEq)...])
+                    } else {
+                        rhs = ""
+                    }
+                    let parsedArgs = Self.parseTOMLStringArray(rhs) ?? []
+                    return (lineRange: startIdx..<(endIdx + 1), rawText: rawText, commandArgs: parsedArgs)
+                }
+            }
+            bracketDepth = max(0, bracketDepth + netBracketDelta(in: trimmed))
+            idx += 1
+        }
+        return nil
+    }
+
+    /// Parses a TOML array of single- or double-quoted strings (`["cmd", '--flag', "arg"]`),
+    /// stripping inline `# ...` comments outside quoted strings so comments containing `[brackets]`
+    /// never break parsing.
+    private static func parseTOMLStringArray(_ raw: String) -> [String]? {
+        let stripped = stripTOMLComments(raw)
+        var i = stripped.startIndex
+        while i < stripped.endIndex && stripped[i].isWhitespace {
+            i = stripped.index(after: i)
+        }
+        guard i < stripped.endIndex, stripped[i] == "[" else { return nil }
+        i = stripped.index(after: i)
+
+        var items: [String] = []
+        var closedArray = false
+        var expectingItemOrClose = true
+
+        while i < stripped.endIndex {
+            let ch = stripped[i]
+            if ch.isWhitespace {
+                i = stripped.index(after: i)
+                continue
+            }
+            if ch == "]" {
+                closedArray = true
+                i = stripped.index(after: i)
+                break
+            }
+            if !expectingItemOrClose {
+                if ch == "," {
+                    expectingItemOrClose = true
+                    i = stripped.index(after: i)
+                    continue
+                }
+                return nil
+            }
+            if ch == "\"" {
+                i = stripped.index(after: i)
+                var value = ""
+                var closed = false
+                while i < stripped.endIndex {
+                    let c = stripped[i]
+                    if c == "\\" {
+                        let next = stripped.index(after: i)
+                        guard next < stripped.endIndex else { return nil }
+                        let esc = stripped[next]
+                        switch esc {
+                        case "n": value.append("\n")
+                        case "t": value.append("\t")
+                        case "r": value.append("\r")
+                        case "\"": value.append("\"")
+                        case "\\": value.append("\\")
+                        default: value.append(esc)
+                        }
+                        i = stripped.index(after: next)
+                        continue
+                    }
+                    if c == "\"" {
+                        closed = true
+                        i = stripped.index(after: i)
+                        break
+                    }
+                    value.append(c)
+                    i = stripped.index(after: i)
+                }
+                guard closed else { return nil }
+                items.append(value)
+                expectingItemOrClose = false
+                continue
+            }
+            if ch == "'" {
+                i = stripped.index(after: i)
+                var value = ""
+                var closed = false
+                while i < stripped.endIndex {
+                    let c = stripped[i]
+                    if c == "'" {
+                        closed = true
+                        i = stripped.index(after: i)
+                        break
+                    }
+                    value.append(c)
+                    i = stripped.index(after: i)
+                }
+                guard closed else { return nil }
+                items.append(value)
+                expectingItemOrClose = false
+                continue
+            }
+            return nil
+        }
+
+        guard closedArray else { return nil }
+        while i < stripped.endIndex {
+            guard stripped[i].isWhitespace else { return nil }
+            i = stripped.index(after: i)
+        }
+        return items
+    }
+
+    /// Strips `# ...` TOML comments outside single- and double-quoted strings while preserving newlines.
+    private static func stripTOMLComments(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        let chars = Array(text)
+        var i = 0
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+
+        while i < chars.count {
+            let ch = chars[i]
+            if inDouble {
+                result.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inSingle {
+                result.append(ch)
+                if ch == "'" {
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if ch == "#" {
+                while i < chars.count && chars[i] != "\n" {
+                    i += 1
+                }
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            }
+            result.append(ch)
+            i += 1
+        }
+        return result
     }
 
     private func hasUnmanagedRootKey(_ targetKey: String, in text: String) -> Bool {
@@ -1122,70 +1500,206 @@ public struct HookConfigManager: Sendable {
     // MARK: - Atomic IO & Permission Preservation
 
     private struct FileSnapshot {
+        let resolvedURL: URL
         let existed: Bool
         let data: Data?
-        let posixPermissions: NSNumber?
+        let targetMode: mode_t
+        let rawMode: mode_t?
+    }
+
+    /// Resolves symbolic links (including relative, chained, and dangling symlinks) so config
+    /// writes update the target file without destroying dotfiles symlinks (Stow, chezmoi, Nix).
+    private func resolveTargetURL(for url: URL) throws -> URL {
+        let fm = FileManager.default
+        var current = url
+        var visited = Set<String>()
+        for _ in 0..<16 {
+            var lst = stat()
+            guard lstat(current.path, &lst) == 0 else {
+                let parent = current.deletingLastPathComponent().resolvingSymlinksInPath()
+                return parent.appendingPathComponent(current.lastPathComponent)
+            }
+            let isSymlink = (lst.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+            if !isSymlink {
+                return current.resolvingSymlinksInPath()
+            }
+            guard visited.insert(current.path).inserted else {
+                throw HookConfigError.ioFailed(path: url.path, reason: "symbolic link loop detected")
+            }
+            let destination: String
+            do {
+                destination = try fm.destinationOfSymbolicLink(atPath: current.path)
+            } catch {
+                throw HookConfigError.ioFailed(path: url.path, reason: "could not resolve symlink: \(error.localizedDescription)")
+            }
+            if destination.hasPrefix("/") {
+                current = URL(fileURLWithPath: destination).standardizedFileURL
+            } else {
+                current = current.deletingLastPathComponent()
+                    .appendingPathComponent(destination)
+                    .standardizedFileURL
+            }
+        }
+        throw HookConfigError.ioFailed(path: url.path, reason: "too many levels of symbolic links")
+    }
+
+    private func verifyTargetWritable(resolvedURL: URL, displayPath: String, existed: Bool, rawMode: mode_t?) throws {
+        if existed {
+            let isReadOnlyMode = rawMode.map { ($0 & mode_t(0o222)) == 0 } ?? false
+            if isReadOnlyMode || access(resolvedURL.path, W_OK) != 0 {
+                throw HookConfigError.ioFailed(
+                    path: displayPath,
+                    reason: "target '\(resolvedURL.path)' is read-only (for example, Nix store or chmod 0444); left untouched"
+                )
+            }
+        }
+        let dir = resolvedURL.deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: dir.path) && access(dir.path, W_OK) != 0 {
+            throw HookConfigError.ioFailed(
+                path: displayPath,
+                reason: "target directory '\(dir.path)' is read-only; left untouched"
+            )
+        }
     }
 
     private func readSnapshotIfExists(url: URL) throws -> FileSnapshot {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            return FileSnapshot(existed: false, data: nil, posixPermissions: nil)
+        let resolvedURL = try resolveTargetURL(for: url)
+        var st = stat()
+        if stat(resolvedURL.path, &st) != 0 {
+            if errno == ENOENT {
+                return FileSnapshot(
+                    resolvedURL: resolvedURL,
+                    existed: false,
+                    data: nil,
+                    targetMode: mode_t(0o600),
+                    rawMode: nil
+                )
+            }
+            let err = String(cString: strerror(errno))
+            throw HookConfigError.ioFailed(path: url.path, reason: err)
         }
         do {
-            let data = try Data(contentsOf: url)
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            let perms = attrs[.posixPermissions] as? NSNumber
-            return FileSnapshot(existed: true, data: data, posixPermissions: perms)
+            let data = try Data(contentsOf: resolvedURL)
+            let rawMode = st.st_mode & mode_t(0o777)
+            // Read target stat() permissions (never lstat() on a symlink) and clamp to safe
+            // non-executable, non-group/world-writable bits (mode & 0o644).
+            let clamped = rawMode & mode_t(0o644)
+            let safeMode = (clamped & mode_t(0o600)) == mode_t(0o600) ? clamped : mode_t(0o600)
+            return FileSnapshot(
+                resolvedURL: resolvedURL,
+                existed: true,
+                data: data,
+                targetMode: safeMode,
+                rawMode: rawMode
+            )
         } catch {
             throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
         }
     }
 
     private func atomicWriteCheckingConcurrentEdit(url: URL, data: Data, original: FileSnapshot) throws {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        do {
-            if !fm.fileExists(atPath: dir.path) {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
-        } catch {
-            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
-        }
+        try verifyTargetWritable(
+            resolvedURL: original.resolvedURL,
+            displayPath: url.path,
+            existed: original.existed,
+            rawMode: original.rawMode
+        )
 
         // Re-check disk contents right before swapping to detect concurrent edits.
-        let existsNow = fm.fileExists(atPath: url.path)
+        var currentStat = stat()
+        let existsNow = (stat(original.resolvedURL.path, &currentStat) == 0)
         if original.existed != existsNow {
             throw HookConfigError.concurrentModification(path: url.path)
         }
         if original.existed {
-            let currentData = try? Data(contentsOf: url)
+            let currentData = try? Data(contentsOf: original.resolvedURL)
             if currentData != original.data {
                 throw HookConfigError.concurrentModification(path: url.path)
             }
         }
 
-        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).pixelperch.tmp.\(UUID().uuidString)")
-        do {
-            try data.write(to: tempURL, options: .atomic)
-            let targetPerms = original.posixPermissions ?? NSNumber(value: Int16(0o600))
-            try fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: tempURL.path)
+        try atomicWritePrivateFile(
+            to: original.resolvedURL,
+            data: data,
+            mode: original.targetMode,
+            displayPath: url.path
+        )
+    }
 
-            if existsNow {
-                if rename(tempURL.path, url.path) != 0 {
-                    let err = String(cString: strerror(errno))
-                    throw HookConfigError.ioFailed(path: url.path, reason: err)
-                }
-            } else {
-                try fm.moveItem(at: tempURL, to: url)
+    /// Atomically writes `data` to `targetURL` via POSIX `open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)`,
+    /// `fchmod`, and `rename()`, ensuring zero `0644` TOCTOU exposure window and preserving symlinks.
+    private func atomicWritePrivateFile(
+        to targetURL: URL,
+        data: Data,
+        mode: mode_t,
+        displayPath: String? = nil
+    ) throws {
+        let reportedPath = displayPath ?? targetURL.path
+        let resolvedTarget = try resolveTargetURL(for: targetURL)
+        let dir = resolvedTarget.deletingLastPathComponent()
+        let fm = FileManager.default
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
-            try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: url.path)
-        } catch let configErr as HookConfigError {
-            try? fm.removeItem(at: tempURL)
-            throw configErr
         } catch {
-            try? fm.removeItem(at: tempURL)
-            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: error.localizedDescription)
+        }
+
+        let tempURL = dir.appendingPathComponent(".\(resolvedTarget.lastPathComponent).pixelperch.tmp.\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            let err = String(cString: strerror(errno))
+            throw HookConfigError.ioFailed(path: reportedPath, reason: "could not create temporary file: \(err)")
+        }
+
+        var fdOpen = true
+        func cleanup() {
+            if fdOpen {
+                _ = close(fd)
+                fdOpen = false
+            }
+            _ = unlink(tempURL.path)
+        }
+
+        let writeError: String? = data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress, rawBuffer.count > 0 else {
+                return nil
+            }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = write(fd, baseAddress.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return String(cString: strerror(errno))
+                }
+                totalWritten += written
+            }
+            return nil
+        }
+        if let writeError {
+            cleanup()
+            throw HookConfigError.ioFailed(path: reportedPath, reason: writeError)
+        }
+
+        if fchmod(fd, mode) != 0 {
+            let err = String(cString: strerror(errno))
+            cleanup()
+            throw HookConfigError.ioFailed(path: reportedPath, reason: "could not enforce file permissions: \(err)")
+        }
+
+        let closeResult = close(fd)
+        fdOpen = false
+        if closeResult != 0 {
+            let err = String(cString: strerror(errno))
+            _ = unlink(tempURL.path)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: err)
+        }
+
+        if rename(tempURL.path, resolvedTarget.path) != 0 {
+            let err = String(cString: strerror(errno))
+            _ = unlink(tempURL.path)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: err)
         }
     }
 
