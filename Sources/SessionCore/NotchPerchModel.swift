@@ -57,6 +57,10 @@ public struct NotchRect: Codable, Equatable, Hashable, Sendable {
     public var minY: Double { y }
     public var maxY: Double { y + height }
     public var midY: Double { y + height / 2.0 }
+
+    public func contains(x px: Double, y py: Double) -> Bool {
+        px >= minX && px <= maxX && py >= minY && py <= maxY
+    }
 }
 
 /// Pure, cross-platform visual state for the Dynamic Notch perch.
@@ -204,6 +208,35 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
         case .expanded:
             return expandedFrame(hasOverflow: hasOverflow)
         }
+    }
+
+    /// Magnetic proximity halo around the collapsed notch (`horizontalPadding` left/right and
+    /// `bottomPadding` below the notch bezel) so moving the pointer *close* to the notch expands
+    /// it naturally without enlarging `collapsedFrame` or swallowing clicks on underlying tabs.
+    public func hoverProximityZone(
+        sessionCount: Int,
+        horizontalPadding: Double = 20,
+        bottomPadding: Double = 16
+    ) -> NotchRect {
+        let base = collapsedFrame(sessionCount: sessionCount)
+        return topAnchoredFrame(
+            width: base.width + max(0, horizontalPadding) * 2.0,
+            height: base.height + max(0, bottomPadding)
+        )
+    }
+
+    /// Slightly padded retention zone around the expanded tray so brief edge excursions
+    /// do not accidentally collapse the tray while moving toward buttons or sprites.
+    public func expandedHoverRetentionZone(
+        hasOverflow: Bool,
+        padding: Double = 14
+    ) -> NotchRect {
+        let base = expandedFrame(hasOverflow: hasOverflow)
+        let pad = max(0, padding)
+        return topAnchoredFrame(
+            width: base.width + pad * 2.0,
+            height: base.height + pad
+        )
     }
 
     private func topAnchoredFrame(width: Double, height: Double) -> NotchRect {

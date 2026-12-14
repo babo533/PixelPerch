@@ -416,3 +416,41 @@ private func makeShelf(
     #expect(negativeNotch.collapsedFrame(sessionCount: 2).midX == -756)
 }
 
+@Test func notchProximityHoverZoneExtendsBeyondCollapsedBezelWithoutOverlappingFarContent() {
+    let mbp = NotchDisplayMetrics(
+        screenFrame: NotchRect(x: 0, y: 0, width: 1512, height: 982),
+        visibleFrame: NotchRect(x: 0, y: 0, width: 1512, height: 945),
+        auxTopLeft: NotchRect(x: 0, y: 945, width: 656, height: 37),
+        auxTopRight: NotchRect(x: 856, y: 945, width: 656, height: 37)
+    )
+
+    let collapsed = mbp.collapsedFrame(sessionCount: 2)
+    let proximity = mbp.hoverProximityZone(sessionCount: 2)
+
+    // Collapsed frame stays flush to the 37pt menu bar so clicks below it pass through.
+    #expect(collapsed.height == 37)
+    #expect(proximity.maxY == collapsed.maxY)
+    #expect(proximity.width == collapsed.width + 40)
+    #expect(proximity.height == collapsed.height + 16)
+
+    // A pointer 10pt directly below the notch bezel is outside collapsedFrame but inside proximity.
+    let justBelowNotchY = collapsed.minY - 10
+    #expect(collapsed.contains(x: mbp.notchCenterX, y: justBelowNotchY) == false)
+    #expect(proximity.contains(x: mbp.notchCenterX, y: justBelowNotchY) == true)
+
+    // A pointer 12pt beside the collapsed flank is inside proximity.
+    #expect(collapsed.contains(x: collapsed.maxX + 12, y: collapsed.midY) == false)
+    #expect(proximity.contains(x: collapsed.maxX + 12, y: collapsed.midY) == true)
+
+    // A pointer further down in the main window does NOT trigger proximity.
+    #expect(proximity.contains(x: mbp.notchCenterX, y: collapsed.minY - 40) == false)
+
+    // Expanded retention zone adds a 14pt grace cushion around the expanded tray.
+    let expanded = mbp.expandedFrame(hasOverflow: false)
+    let retention = mbp.expandedHoverRetentionZone(hasOverflow: false)
+    #expect(retention.width == expanded.width + 28)
+    #expect(retention.height == expanded.height + 14)
+    #expect(retention.contains(x: expanded.midX, y: expanded.minY - 8) == true)
+    #expect(retention.contains(x: expanded.midX, y: expanded.minY - 30) == false)
+}
+

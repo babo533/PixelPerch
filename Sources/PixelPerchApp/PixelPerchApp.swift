@@ -197,9 +197,14 @@ final class NotchPerchController {
     private var lastVisualState: NotchVisualState = .collapsed
     private var lastSessionCount: Int = 0
     private var lastHasOverflow: Bool = false
+    private var cachedMetrics: NotchDisplayMetrics = NotchPerchController.currentDisplayMetrics()
+    private var isPointerInProximity: Bool = false
+    private var suppressHoverUntilExit: Bool = false
     private var hoverEnterTask: Task<Void, Never>?
     private var hoverExitTask: Task<Void, Never>?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var localMouseMonitor: Any?
 
     var onMetricsChanged: ((NotchDisplayMetrics) -> Void)?
     var onHoverStateChanged: ((Bool) -> Void)?
@@ -219,6 +224,12 @@ final class NotchPerchController {
     deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
         }
     }
 
@@ -284,6 +295,7 @@ final class NotchPerchController {
 
         if visible {
             let metrics = Self.currentDisplayMetrics()
+            cachedMetrics = metrics
             onMetricsChanged?(metrics)
             let frame = Self.nsRect(
                 from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
@@ -292,7 +304,7 @@ final class NotchPerchController {
                 let created = NotchPerchPanel(contentRect: frame, hideInFullScreen: hideInFullScreen)
                 let container = NotchTrackingContainerView(rootView: NotchPerchView(model: model))
                 container.onHoverChanged = { [weak self] hovering in
-                    self?.handleHoverChanged(hovering)
+                    self?.handleDirectTrackingHover(hovering)
                 }
                 created.contentView = container
                 panel = created
@@ -300,8 +312,11 @@ final class NotchPerchController {
                 panel?.setHideInFullScreen(hideInFullScreen)
                 applyFrame(frame)
             }
+            startProximityMonitors()
             panel?.orderFrontRegardless()
         } else {
+            stopProximityMonitors()
+            isPointerInProximity = false
             hoverEnterTask?.cancel()
             hoverEnterTask = nil
             hoverExitTask?.cancel()
@@ -321,6 +336,7 @@ final class NotchPerchController {
         guard isVisible, panel != nil else { return }
 
         let metrics = Self.currentDisplayMetrics()
+        cachedMetrics = metrics
         onMetricsChanged?(metrics)
         let targetFrame = Self.nsRect(
             from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
@@ -330,9 +346,11 @@ final class NotchPerchController {
 
     func realignForCurrentScreen() {
         let metrics = Self.currentDisplayMetrics()
+        cachedMetrics = metrics
         onMetricsChanged?(metrics)
         guard isVisible, let panel else { return }
-        if !panel.frame.contains(NSEvent.mouseLocation) {
+        if !isPointerInActiveHoverZone(point: NSEvent.mouseLocation) {
+            isPointerInProximity = false
             hoverEnterTask?.cancel()
             hoverEnterTask = nil
             onHoverStateChanged?(false)
@@ -351,6 +369,88 @@ final class NotchPerchController {
         }
     }
 
+    private func startProximityMonitors() {
+        if globalMouseMonitor == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.evaluatePointerProximity()
+                }
+            }
+        }
+        if localMouseMonitor == nil {
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.evaluatePointerProximity()
+                }
+                return event
+            }
+        }
+    }
+
+    private func stopProximityMonitors() {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
+        }
+    }
+
+    private func isPointerInActiveHoverZone(point: NSPoint) -> Bool {
+        if let panel, panel.frame.contains(point) {
+            return true
+        }
+        let px = Double(point.x)
+        let py = Double(point.y)
+        if lastVisualState == .expanded {
+            return cachedMetrics
+                .expandedHoverRetentionZone(hasOverflow: lastHasOverflow)
+                .contains(x: px, y: py)
+        }
+        return cachedMetrics
+            .hoverProximityZone(sessionCount: lastSessionCount)
+            .contains(x: px, y: py)
+    }
+
+    func suppressHoverUntilPointerLeaves() {
+        suppressHoverUntilExit = true
+        hoverEnterTask?.cancel()
+        hoverEnterTask = nil
+        hoverExitTask?.cancel()
+        hoverExitTask = nil
+    }
+
+    private func evaluatePointerProximity() {
+        guard isVisible, panel != nil else { return }
+        let inZone = isPointerInActiveHoverZone(point: NSEvent.mouseLocation)
+        if suppressHoverUntilExit {
+            if !inZone {
+                suppressHoverUntilExit = false
+                isPointerInProximity = false
+            }
+            return
+        }
+        guard inZone != isPointerInProximity else { return }
+        isPointerInProximity = inZone
+        handleHoverChanged(inZone)
+    }
+
+    private func handleDirectTrackingHover(_ hovering: Bool) {
+        let inZone = hovering || isPointerInActiveHoverZone(point: NSEvent.mouseLocation)
+        if suppressHoverUntilExit {
+            if !inZone {
+                suppressHoverUntilExit = false
+                isPointerInProximity = false
+            }
+            return
+        }
+        guard inZone != isPointerInProximity else { return }
+        isPointerInProximity = inZone
+        handleHoverChanged(inZone)
+    }
+
     private func handleHoverChanged(_ hovering: Bool) {
         hoverEnterTask?.cancel()
         hoverEnterTask = nil
@@ -359,19 +459,22 @@ final class NotchPerchController {
         if hovering {
             // Brief hover-intent delay prevents accidental expansion when crossing to an upper display
             // and gives users time to click the dismiss button on a peeking alert banner.
-            let delayMs: Int = (lastVisualState == .peeking) ? 260 : 140
+            let delayMs: Int = (lastVisualState == .peeking) ? 260 : 110
             hoverEnterTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self, !Task.isCancelled else { return }
-                if let panel = self.panel, panel.frame.contains(NSEvent.mouseLocation) {
+                if self.isPointerInActiveHoverZone(point: NSEvent.mouseLocation) {
                     self.onHoverStateChanged?(true)
+                } else {
+                    self.isPointerInProximity = false
                 }
             }
         } else {
             hoverExitTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(220))
                 guard let self, !Task.isCancelled else { return }
-                if let panel = self.panel, panel.frame.contains(NSEvent.mouseLocation) {
+                if self.isPointerInActiveHoverZone(point: NSEvent.mouseLocation) {
+                    self.isPointerInProximity = true
                     return
                 }
                 self.onHoverStateChanged?(false)
@@ -918,6 +1021,7 @@ final class ShelfViewModel: ObservableObject {
 
     func dismissFirstRunWelcome() {
         markFirstRunWelcomeShown()
+        notchController.suppressHoverUntilPointerLeaves()
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
@@ -966,6 +1070,7 @@ final class ShelfViewModel: ObservableObject {
         if shouldShowFirstRunWelcome {
             markFirstRunWelcomeShown()
         }
+        notchController.suppressHoverUntilPointerLeaves()
         dismissedEscalationSignature = notchStateController.escalationSignature(for: displayedSnapshot)
         isNotchHovered = false
         isNotchPinnedOpen = false
