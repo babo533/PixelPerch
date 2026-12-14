@@ -1,46 +1,52 @@
 # Pixel Perch
 
-**A quiet, local-first companion for AI coding sessions.**
+**Your MacBook notch, now a quiet home for every live AI coding agent.**
 
-Each 8-bit character on your perch represents a live interactive session across **Claude Code**, **Codex CLI**, and **Antigravity IDE / CLI**. Glance at what changed since your last visit, spot pending approvals without getting interrupted, and jump straight back to the exact terminal tab or IDE window that owns it.
+Each 8-bit character on your perch (Pip, Moss, Fig, and Sunny) represents a live interactive session across **Claude Code**, **Codex CLI**, and **Antigravity IDE / CLI**. Hover the notch to drop down your grassy island tray, spot approvals or stuck loops at a glance, jump straight to the exact terminal tab or IDE window with `⌃⌥Space`, and jump right back to what you were doing with `⌃⌥B`.
 
-- **Zero per-session setup:** Open your usual terminal or IDE and run `claude`, `codex`, or `agy` as usual. Live interactive sessions appear automatically—including npm/nvm/Volta/Bun installs and prerelease builds—while one-shot scripts (`claude -p`, `codex exec`) and background daemons stay off the perch.
-- **Quiet by design:** Never steals keyboard focus, never pops open over your editor, respects Reduce Motion, and keeps a bounded footprint.
-- **Verified jump-to-tab / IDE focus:** Matches Apple Terminal, iTerm2, tmux panes (`switch-client` + socket discovery), kitty windows, and WezTerm panes by verified live TTY/PID, and matches Antigravity IDE, Cursor, VS Code, and Windsurf windows by verified workspace—never guessing when a tab closed or a PID was reused.
-- **Workflow guardrails (not just cosmetics):** Detects shared git checkout collisions across agents (with copyable `git worktree add` commands), escalates repeated test/build thrash loops (`3x+`), tracks unverified edits with an opt-in `--verify-before-stop` gate, prioritizes your attention queue (`perch next`), and summarizes local friction (`perch insights`) and cross-agent handoffs (`perch handoff`).
-- **100% local & privacy-first:** No accounts, no cloud sync, no telemetry, no network calls. Prompts, raw shell commands, tool outputs, and transcripts are **never stored**—only allowlisted activity summaries kept in user-private `0700`/`0600` storage.
+- **Dynamic Notch Mode ("Notch Perch"):** Lives flush with your MacBook camera notch (or floats as a **Corner Island** on non-notch displays, or **Menu Bar Only**—switch anytime in 1 click). Quietly tucks mini crew sprites beside the notch while you work, drops a dismissible peek banner only when an agent needs you, and stays hidden in full-screen apps and screen shares by default.
+- **Jump There (`⌃⌥Space`) & Jump Back (`⌃⌥B`):** Cycle through blocked, looping, or unread agents from any app without Accessibility permissions, then hit `⌃⌥B` (or click **Back ↩**) to return straight to your browser, docs, or editor.
+- **Zero per-session setup:** Open your usual terminal or IDE and run `claude`, `codex`, or `agy` as usual. Live sessions appear automatically while one-shot scripts and background tasks stay off the perch.
+- **Real workflow guardrails:** Warns when two agents edit the same git checkout (with a 1-click safe `git worktree add` command), flags repeated test/build failure loops (`3x+`), offers an optional **Verify before stop** gate, and builds 1-click cross-agent **Handoff** briefs.
+- **100% local & privacy-first:** No accounts, no cloud sync, no telemetry, and no network calls. Prompts, raw shell commands, tool outputs, and transcripts are **never stored**—only compact activity summaries kept locally in private user storage.
 
 ---
 
 ## Install & Quick Start
 
-### Option A: macOS App Release (Zero Toolchain)
-Download `PixelPerch-<version>-macos-arm64.dmg` from GitHub Releases (or use the bundled Homebrew Cask in [`packaging/homebrew/Casks/pixel-perch.rb`](packaging/homebrew/Casks/pixel-perch.rb)), drag **PixelPerch.app** to `/Applications`, and launch it. The `.app` bundle embeds `perch` and `perch-discover`, so clicking **Setup & Flow → Connect Detected Agents** sets up hooks with zero terminal setup required.
-
-- **Global Hotkey (`⌃⌥Space`):** Jump straight to the highest-priority blocked, looping, or unread session from any app (zero Accessibility permission required).
-- **In-App Controls (`Setup & Flow` tab):** Always-accessible agent health, 1-click **Chain Notify** for Codex, **Verify before stop** toggle, opt-in high-signal escalation notifications, **Launch at Login**, and **Today's Flow** 24h metrics.
-- **Session Context at a Glance:** Live elapsed timers (`Waiting 4m`), local changed-file previews (`2 changed: Auth.swift, Tests.swift`), 1-click **Copy Handoff**, and inline local task labels.
+### Option A: macOS App Release (Recommended, Zero Toolchain)
+1. Download `PixelPerch-<version>-macos-arm64.dmg` from GitHub Releases (or use the bundled Homebrew Cask in [`packaging/homebrew/Casks/pixel-perch.rb`](packaging/homebrew/Casks/pixel-perch.rb)).
+2. Drag **PixelPerch.app** into `/Applications` and open it.
+   - **macOS Gatekeeper note (ad-hoc signed builds):** If macOS says the app cannot be verified on first launch, either **Right-Click → Open** on `PixelPerch.app` in `/Applications`, or run:
+     ```sh
+     xattr -cr /Applications/PixelPerch.app
+     open /Applications/PixelPerch.app
+     ```
+3. On first launch, the Notch Perch welcomes you with 1-click **Connect Detected Agents** (zero terminal setup needed) and an optional **Preview Demo Crew** mode so you can try Pip, Moss, Fig & Sunny immediately.
 
 ### Option B: Build from Source (Swift 6.0+)
 
-Requires **Swift 6.0+** (macOS 14+ for the menu bar app; macOS or Linux for the `perch` CLI and test suite).
+Requires **Swift 6.0+** (macOS 14+ for the menu bar & notch app; macOS or Linux for the `perch` CLI and test suite).
+
+Try an offline preview right away with zero side effects:
 
 ```sh
-# 1. Try an offline preview right away (zero side effects)
 swift run perch demo
-
-# 2. Check detected local agents, focus support, and privacy setup
 swift run perch doctor
+```
 
-# 3. Install CLI binaries into ~/.local/bin (add --app on macOS for PixelPerch.app)
-./scripts/install.sh
-# macOS menu bar app (bundles perch + perch-discover inside PixelPerch.app):
+Install the `perch` CLI into `~/.local/bin` and build `~/Applications/PixelPerch.app` on macOS:
+
+```sh
 ./scripts/install.sh --app
+export PATH="$HOME/.local/bin:$PATH"
+open ~/Applications/PixelPerch.app
+```
 
-# 4. Safely connect detected local agents (add --chain to preserve an existing Codex notify hook)
+Connect detected local agents (add `--chain` to preserve an existing Codex `notify` hook) and watch live status:
+
+```sh
 perch connect
-
-# 5. Watch live sessions in your terminal (or launch ~/Applications/PixelPerch.app on macOS)
 perch status --watch
 ```
 

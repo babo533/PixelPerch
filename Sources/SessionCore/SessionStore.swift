@@ -599,8 +599,11 @@ public actor SessionStore {
                 let others = sortedMembers.filter { $0.id != member.id }
                 let otherIds = others.map(\.id)
                 let otherChars = others.map { characterDisplayName($0.characterId) }
-                let sanitizedBranch = (branch ?? "agent").replacingOccurrences(of: "/", with: "-")
-                let recommendation = "git worktree add ../\(projectName)-\(sanitizedBranch)-wt -b \(sanitizedBranch)-wt"
+                let recommendation = HandoffBuilder.worktreeCommand(
+                    projectName: projectName,
+                    branch: branch,
+                    suffix: "wt"
+                )
                 result[member.id] = CollisionWarning(
                     conflictingSessionIds: otherIds,
                     conflictingCharacters: otherChars,

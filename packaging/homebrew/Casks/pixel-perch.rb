@@ -13,7 +13,12 @@ cask "pixel-perch" do
   binary "#{appdir}/PixelPerch.app/Contents/MacOS/perch"
   binary "#{appdir}/PixelPerch.app/Contents/MacOS/perch-discover"
 
-  uninstall quit: "dev.pixelperch.app"
+  uninstall quit:   "dev.pixelperch.app",
+            script: {
+              executable:   "#{appdir}/PixelPerch.app/Contents/MacOS/perch",
+              args:         ["disconnect"],
+              must_succeed: false,
+            }
 
   zap trash: [
     "~/Library/Application Support/PixelPerch",

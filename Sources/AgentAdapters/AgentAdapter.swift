@@ -104,38 +104,256 @@ public enum PrivacySafeClassifier {
         return exitCode == 0 ? .completed : nil
     }
 
-    /// Extracts ONLY the safe leading command verb (e.g. `swift test`, `npm test`, `pytest`)
+    /// Extracts ONLY the safe leading command category (`"test"` or `"build"`)
     /// from an ephemeral tool input so raw arguments, secrets, and prompts are discarded immediately.
+    /// Handles shell env var prefixes (`CI=1`, `FOO=bar`), chained directory/export prefixes
+    /// (`cd api && pytest`), and 3-token package manager commands (`npm run build`, `pnpm run test`).
     public static func extractSafeCommandCategory(fromRawCommand command: String?) -> String? {
         guard let command else { return nil }
-        let tokens = command
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" })
-            .prefix(3)
-            .map { $0.lowercased() }
+        let segments = splitShellSegments(command)
+        var detectedBuild = false
 
-        guard let first = tokens.first else { return nil }
-        let second = tokens.count > 1 ? tokens[1] : ""
+        for segment in segments {
+            let tokens = normalizedCommandTokens(from: segment)
+            guard let firstRaw = tokens.first else { continue }
+            let first = executableBasename(firstRaw)
+
+            // Skip setup-only shell builtins so subsequent chained segments decide the category.
+            if ["cd", "pushd", "popd", "export", "unset", "set", "source", ".", "true"].contains(first) {
+                continue
+            }
+
+            let second = tokens.count > 1 ? tokens[1] : ""
+            let third = tokens.count > 2 ? tokens[2] : ""
+
+            if matchesTestInvocation(first: first, second: second, third: third) {
+                return "test"
+            }
+            if matchesBuildInvocation(first: first, second: second, third: third) {
+                detectedBuild = true
+            }
+        }
+
+        return detectedBuild ? "build" : nil
+    }
+
+    private static func splitShellSegments(_ command: String) -> [[String]] {
+        var segments: [[String]] = []
+        var currentSegment: [String] = []
+        var currentToken = ""
+        let chars = Array(command)
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+
+        func flushToken() {
+            if !currentToken.isEmpty {
+                currentSegment.append(currentToken)
+                currentToken = ""
+            }
+        }
+
+        func flushSegment() {
+            flushToken()
+            if !currentSegment.isEmpty {
+                segments.append(currentSegment)
+                currentSegment = []
+            }
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                } else {
+                    currentToken.append(ch)
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                if escaped {
+                    currentToken.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                } else {
+                    currentToken.append(ch)
+                }
+                i += 1
+                continue
+            }
+
+            if escaped {
+                currentToken.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                i += 1
+                continue
+            }
+            if ch == "'" {
+                inSingle = true
+                i += 1
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+                i += 1
+                continue
+            }
+            if ch == ";" || ch == "\n" {
+                flushSegment()
+                i += 1
+                continue
+            }
+            if (ch == "&" || ch == "|"), i + 1 < chars.count, chars[i + 1] == ch {
+                flushSegment()
+                i += 2
+                continue
+            }
+            if ch == " " || ch == "\t" || ch == "\r" {
+                flushToken()
+                i += 1
+                continue
+            }
+            currentToken.append(ch)
+            i += 1
+        }
+        flushSegment()
+        return segments
+    }
+
+    private static func normalizedCommandTokens(from rawTokens: [String]) -> [String] {
+        var index = 0
+        while index < rawTokens.count {
+            let token = rawTokens[index]
+            let lower = token.lowercased()
+            if isEnvAssignment(token) {
+                index += 1
+                continue
+            }
+            if index == 0 || (index > 0 && (lower == "env" || lower == "command" || lower == "time")) {
+                if lower == "env" {
+                    index += 1
+                    while index < rawTokens.count {
+                        let flag = rawTokens[index]
+                        if flag == "-u" || flag == "--unset" {
+                            index += 2
+                        } else if flag.hasPrefix("-") || isEnvAssignment(flag) {
+                            index += 1
+                        } else {
+                            break
+                        }
+                    }
+                    continue
+                }
+                if lower == "command" || lower == "time" {
+                    index += 1
+                    continue
+                }
+            }
+            break
+        }
+        return rawTokens[index...].prefix(4).map { $0.lowercased() }
+    }
+
+    private static func isEnvAssignment(_ token: String) -> Bool {
+        guard let eq = token.firstIndex(of: "="), eq > token.startIndex else { return false }
+        let name = token[..<eq]
+        guard let first = name.first, first.isASCII && (first.isLetter || first == "_") else {
+            return false
+        }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
+    }
+
+    private static func executableBasename(_ token: String) -> String {
+        if let slash = token.lastIndex(of: "/") {
+            let base = String(token[token.index(after: slash)...])
+            if !base.isEmpty { return base }
+        }
+        return token
+    }
+
+    private static func matchesTestInvocation(first: String, second: String, third: String) -> Bool {
+        let singleTests: Set<String> = [
+            "pytest", "jest", "vitest", "mocha", "rspec", "ctest", "unittest"
+        ]
+        if singleTests.contains(first) { return true }
+
         let pair = second.isEmpty ? first : "\(first) \(second)"
+        let pairTests: Set<String> = [
+            "swift test", "npm test", "npm t", "pnpm test", "yarn test", "bun test",
+            "cargo test", "cargo nextest", "go test", "xcodebuild test", "bazel test",
+            "make test", "make check", "rake test", "mix test", "dotnet test",
+            "gradle test", "gradlew test", "mvn test", "npx vitest", "npx jest", "npx mocha"
+        ]
+        if pairTests.contains(pair) { return true }
 
-        if isTestCommand(pair) { return "test" }
-        if isBuildCommand(pair) { return "build" }
-        return nil
+        let triple = third.isEmpty ? pair : "\(first) \(second) \(third)"
+        let tripleTests: Set<String> = [
+            "python -m pytest", "python3 -m pytest",
+            "python -m unittest", "python3 -m unittest",
+            "uv run pytest", "poetry run pytest", "bundle exec rspec"
+        ]
+        if tripleTests.contains(triple) { return true }
+
+        if ["npm", "pnpm", "yarn", "bun"].contains(first), second == "run", !third.isEmpty {
+            if third == "test" || third.hasPrefix("test:") || third.hasPrefix("test-") {
+                return true
+            }
+        }
+        if first == "yarn", !second.isEmpty, (second.hasPrefix("test:") || second.hasPrefix("test-")) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesBuildInvocation(first: String, second: String, third: String) -> Bool {
+        let singleBuilds: Set<String> = ["xcodebuild", "cmake", "make", "tsc", "ninja"]
+        if singleBuilds.contains(first) { return true }
+
+        let pair = second.isEmpty ? first : "\(first) \(second)"
+        let pairBuilds: Set<String> = [
+            "swift build", "cargo build", "cargo check", "pnpm build", "yarn build",
+            "bun build", "go build", "bazel build", "dotnet build", "gradle build",
+            "gradlew build", "mvn compile", "mvn package", "npx tsc"
+        ]
+        if pairBuilds.contains(pair) { return true }
+
+        if ["npm", "pnpm", "yarn", "bun"].contains(first), second == "run", !third.isEmpty {
+            if third == "build" || third.hasPrefix("build:") || third.hasPrefix("build-") ||
+               third == "compile" || third == "typecheck" {
+                return true
+            }
+        }
+        if first == "yarn", !second.isEmpty, (second.hasPrefix("build:") || second.hasPrefix("build-")) {
+            return true
+        }
+        return false
     }
 
     private static func isTestCommand(_ text: String) -> Bool {
         let patterns = [
-            "swift test", "pytest", "npm test", "pnpm test", "yarn test",
-            "bun test", "cargo test", "go test", "jest", "vitest", "mocha",
-            "rspec", "xcodebuild test", "ctest", "unittest", "test"
+            "swift test", "pytest", "npm test", "npm run test", "pnpm test", "pnpm run test",
+            "yarn test", "yarn run test", "bun test", "bun run test", "cargo test", "go test",
+            "jest", "vitest", "mocha", "rspec", "xcodebuild test", "ctest", "unittest", "test"
         ]
         return patterns.contains { text == $0 || text.hasPrefix($0 + " ") || text.contains(" " + $0) }
     }
 
     private static func isBuildCommand(_ text: String) -> Bool {
         let patterns = [
-            "swift build", "cargo build", "npm run build", "pnpm build",
-            "yarn build", "go build", "xcodebuild", "cmake", "make", "tsc", "build"
+            "swift build", "cargo build", "npm run build", "pnpm build", "pnpm run build",
+            "yarn build", "yarn run build", "bun build", "bun run build",
+            "go build", "xcodebuild", "cmake", "make", "tsc", "build"
         ]
         return patterns.contains { text == $0 || text.hasPrefix($0 + " ") || text.contains(" " + $0) }
     }

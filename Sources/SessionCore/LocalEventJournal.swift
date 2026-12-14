@@ -153,7 +153,6 @@ public struct LocalEventJournal: Sendable {
 
     /// Persists a `lastSeenRevision` cursor for a focused session (mode `0600`).
     public func recordFocusCursor(sessionId: String, revision: UInt64) {
-        try? ensurePrivateDirectory()
         var map = loadFocusCursors()
         map[sessionId] = max(map[sessionId] ?? 0, revision)
         // Bound stored cursors
@@ -164,16 +163,7 @@ public struct LocalEventJournal: Sendable {
             }
         }
         guard let data = try? JSONEncoder().encode(map) else { return }
-        let tempURL = directoryURL.appendingPathComponent(".focus-cursors.tmp.\(UUID().uuidString)")
-        try? data.write(to: tempURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tempURL.path)
-        if FileManager.default.fileExists(atPath: focusCursorsFileURL.path) {
-            if rename(tempURL.path, focusCursorsFileURL.path) != 0 {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        } else {
-            try? FileManager.default.moveItem(at: tempURL, to: focusCursorsFileURL)
-        }
+        try? atomicWritePrivate(data, to: focusCursorsFileURL, tempPrefix: "focus-cursors")
     }
 
     public func loadFocusCursors() -> [String: UInt64] {
@@ -186,7 +176,6 @@ public struct LocalEventJournal: Sendable {
     /// Persists an optional user-pinned local task label (max 60 chars, mode `0600`) for a session.
     /// Passing `nil` or whitespace clears the label cleanly.
     public func recordSessionLabel(sessionId: String, label: String?) {
-        try? ensurePrivateDirectory()
         var map = loadSessionLabels()
         let cleaned = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if cleaned.isEmpty {
@@ -201,16 +190,7 @@ public struct LocalEventJournal: Sendable {
             }
         }
         guard let data = try? JSONEncoder().encode(map) else { return }
-        let tempURL = directoryURL.appendingPathComponent(".session-labels.tmp.\(UUID().uuidString)")
-        try? data.write(to: tempURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tempURL.path)
-        if FileManager.default.fileExists(atPath: sessionLabelsFileURL.path) {
-            if rename(tempURL.path, sessionLabelsFileURL.path) != 0 {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        } else {
-            try? FileManager.default.moveItem(at: tempURL, to: sessionLabelsFileURL)
-        }
+        try? atomicWritePrivate(data, to: sessionLabelsFileURL, tempPrefix: "session-labels")
     }
 
     public func loadSessionLabels() -> [String: String] {
@@ -223,26 +203,13 @@ public struct LocalEventJournal: Sendable {
     /// Compacts the journal atomically to at most `maxStoredEvents` entries.
     public func compact() throws {
         let events = loadEvents()
-        try ensurePrivateDirectory()
-
         let encoder = Self.makeEncoder()
         var payload = Data()
         for event in events.suffix(maxStoredEvents) {
             payload.append(try encoder.encode(event))
             payload.append(0x0A)
         }
-
-        let tempURL = directoryURL.appendingPathComponent(".events.jsonl.tmp.\(UUID().uuidString)")
-        try payload.write(to: tempURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tempURL.path)
-        if FileManager.default.fileExists(atPath: eventsFileURL.path) {
-            if rename(tempURL.path, eventsFileURL.path) != 0 {
-                try? FileManager.default.removeItem(at: tempURL)
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-        } else {
-            try? FileManager.default.moveItem(at: tempURL, to: eventsFileURL)
-        }
+        try atomicWritePrivate(payload, to: eventsFileURL, tempPrefix: "events.jsonl")
     }
 
     public func clear() throws {
@@ -254,6 +221,47 @@ public struct LocalEventJournal: Sendable {
         }
         if FileManager.default.fileExists(atPath: sessionLabelsFileURL.path) {
             try FileManager.default.removeItem(at: sessionLabelsFileURL)
+        }
+    }
+
+    /// Atomically writes `data` to `destinationURL` by creating a `0600` temp file via
+    /// POSIX `open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)` (zero `0644` TOCTOU window)
+    /// and swapping it into place with POSIX `rename()`.
+    private func atomicWritePrivate(_ data: Data, to destinationURL: URL, tempPrefix: String) throws {
+        try ensurePrivateDirectory()
+        let tempURL = directoryURL.appendingPathComponent(".\(tempPrefix).tmp.\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        do {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var totalWritten = 0
+                while totalWritten < rawBuffer.count {
+                    let written = write(fd, base.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    totalWritten += written
+                }
+            }
+            guard fchmod(fd, mode_t(0o600)) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            _ = close(fd)
+        } catch {
+            _ = close(fd)
+            _ = unlink(tempURL.path)
+            throw error
+        }
+
+        if rename(tempURL.path, destinationURL.path) != 0 {
+            let err = Int(errno)
+            _ = unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
         }
     }
 

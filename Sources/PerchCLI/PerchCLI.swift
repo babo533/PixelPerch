@@ -567,9 +567,20 @@ public struct PerchCLI: Sendable {
                 lines.append("  • \(r.agent.displayName): \(r.configPath) (\(r.detail))")
             }
         } else {
+            let codexConflict = agentReports.contains { $0.agent == .codex && $0.hasExistingNotifyConflict }
             let anyConnected = agentReports.contains { $0.status == .connected }
             let anyDetected = agentReports.contains { $0.detectedOnSystem }
-            if !anyConnected && anyDetected {
+            let nonCodexUnconnectedDetected = agentReports.contains {
+                $0.agent != .codex && $0.detectedOnSystem && $0.status != .connected
+            }
+            if codexConflict {
+                lines.append("")
+                if nonCodexUnconnectedDetected {
+                    lines.append("Tip: Run `perch connect codex --chain` to preserve your existing Codex `notify` hook, and `perch connect` for other detected agents.")
+                } else {
+                    lines.append("Tip: Run `perch connect codex --chain` to safely preserve and chain your existing Codex `notify` hook.")
+                }
+            } else if !anyConnected && anyDetected {
                 lines.append("")
                 lines.append("Tip: Run `perch connect` to connect your detected local agents safely.")
             } else if !anyConnected {
@@ -642,6 +653,11 @@ public struct PerchCLI: Sendable {
                 i += 1
             case "--marker":
                 i += (i + 1 < args.count ? 2 : 1)
+            case "--":
+                if i + 1 < args.count && payloadInline == nil {
+                    payloadInline = args[i + 1]
+                }
+                i = args.count
             default:
                 if !arg.hasPrefix("-") && payloadInline == nil {
                     payloadInline = arg
@@ -872,21 +888,61 @@ public struct PerchCLI: Sendable {
         lines.append("")
 
         let now = Date()
-        for s in snapshot.listOrder {
+        let shortIds = Self.uniqueShortSessionIds(for: snapshot.listOrder)
+        for (idx, s) in snapshot.listOrder.enumerated() {
             let marker = s.needsAttention ? "[!]" : (s.hasUnreadUpdates ? "[•]" : "[ ]")
             let host = s.terminalApp?.displayName ?? "Terminal"
             let tty = s.terminal.map { " · \($0)" } ?? ""
             let branch = s.gitBranch.map { " @\($0)" } ?? ""
             let pinned = s.customLabel.map { " · \"\($0)\"" } ?? ""
             let elapsed = s.elapsedDurationString(at: now)
-            lines.append("  \(marker) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
-            lines.append("      \(host)\(tty) · state=\(s.state.rawValue) (\(elapsed)) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
+            let shortId = shortIds[s.id] ?? s.id
+            let stateText = Self.humanStateLabel(s.state)
+            lines.append("  #\(idx + 1) \(marker) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
+            lines.append("      id=\(shortId) · \(host)\(tty) · \(stateText) (\(elapsed)) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
             if let collision = s.collisionWarning {
                 lines.append("      ⚠ Collision guard: isolate with `\(collision.recommendation)`")
             }
         }
 
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private static func humanStateLabel(_ state: SessionState) -> String {
+        switch state {
+        case .working: return "working"
+        case .awaitingApproval: return "awaiting approval"
+        case .readyForReview: return "ready for review"
+        case .idle: return "idle"
+        case .stale: return "stale"
+        }
+    }
+
+    private static func uniqueShortSessionIds(for sessions: [SessionSnapshot]) -> [String: String] {
+        var result: [String: String] = [:]
+        result.reserveCapacity(sessions.count)
+        let loweredIds = sessions.map { ($0.id, $0.id.lowercased()) }
+        for (rawId, _) in loweredIds {
+            let minLen = min(10, rawId.count)
+            var chosen = rawId
+            if minLen < rawId.count {
+                var len = minLen
+                while len <= rawId.count {
+                    let prefix = String(rawId.prefix(len))
+                    let lowerPrefix = prefix.lowercased()
+                    let conflicts = loweredIds.contains { otherId, otherLower in
+                        otherId != rawId && otherLower.hasPrefix(lowerPrefix)
+                    }
+                    if !conflicts {
+                        chosen = prefix
+                        break
+                    }
+                    len += 1
+                }
+            }
+            result[rawId] = chosen
+        }
+        return result
     }
 
     // MARK: - next (Attention Queue Triage)
@@ -918,6 +974,7 @@ public struct PerchCLI: Sendable {
 
                 Jump directly to the highest-priority session needing you right now:
                 pending approval -> stuck test/build loop -> checkout collision -> unread review.
+                Automatically skips unfocusable sessions when another attention session can be focused.
 
                 Options:
                   --dry-run   Inspect the top priority session without switching windows/tabs
@@ -931,7 +988,12 @@ public struct PerchCLI: Sendable {
         }
 
         let snapshot = await buildCurrentSnapshot()
-        guard let targetSession = snapshot.listOrder.first(where: { $0.needsAttention || ($0.state == .readyForReview && $0.hasUnreadUpdates) }) else {
+        let attentionCandidates = snapshot.listOrder.filter(\.needsAttention)
+        let unreadReviewCandidates = snapshot.listOrder.filter {
+            !$0.needsAttention && $0.state == .readyForReview && $0.hasUnreadUpdates
+        }
+        let candidates = !attentionCandidates.isEmpty ? attentionCandidates : unreadReviewCandidates
+        guard !candidates.isEmpty else {
             if jsonOutput {
                 let empty = NextTargetJSON(
                     hasTarget: false, reason: nil, sessionId: nil, character: nil,
@@ -943,8 +1005,11 @@ public struct PerchCLI: Sendable {
             return CLIResult(exitCode: 0, stdout: "All sessions are quiet and healthy — nothing needs you right now.\n")
         }
 
-        let reason = triageReason(for: targetSession)
+        let focusableCandidates = candidates.filter(\.focusAvailable)
+
         if dryRun {
+            let targetSession = focusableCandidates.first ?? candidates[0]
+            let reason = triageReason(for: targetSession)
             if jsonOutput {
                 let payload = NextTargetJSON(
                     hasTarget: true,
@@ -962,27 +1027,64 @@ public struct PerchCLI: Sendable {
             }
             let host = targetSession.terminalApp?.displayName ?? "Terminal"
             let branch = targetSession.gitBranch.map { " @\($0)" } ?? ""
+            let skippedUnfocusable = candidates.firstIndex(of: targetSession) ?? 0
+            let skipNote = skippedUnfocusable > 0
+                ? "\n  Note:   skipped \(skippedUnfocusable) higher-priority unfocusable session\(skippedUnfocusable == 1 ? "" : "s")"
+                : ""
             return CLIResult(exitCode: 0, stdout: """
             Next priority: [\(targetSession.characterId)] \(targetSession.projectName)\(branch) (\(targetSession.provider.displayName))
               Reason: \(reason)
-              Host:   \(host)\(targetSession.terminal.map { " · \($0)" } ?? "") (focus=\(targetSession.focusAvailable ? "ready" : "unavailable"))
+              Host:   \(host)\(targetSession.terminal.map { " · \($0)" } ?? "") (focus=\(targetSession.focusAvailable ? "ready" : "unavailable"))\(skipNote)
 
             """)
         }
 
-        let focusTarget = FocusTarget(
-            agent: targetSession.provider,
-            process: targetSession.process,
-            terminal: targetSession.terminal,
-            terminalApp: targetSession.terminalApp ?? .unknown,
-            workingDirectory: targetSession.workingDirectory,
-            conversationId: targetSession.sessionId
-        )
-        let outcome = focusCoordinator.focus(target: focusTarget)
-        if outcome.isFocused {
-            journal.recordFocusCursor(sessionId: targetSession.id, revision: targetSession.revision)
+        var chosenSession: SessionSnapshot?
+        var chosenOutcome: FocusOutcome?
+        var skippedCount = candidates.count - focusableCandidates.count
+        var firstFailure: (session: SessionSnapshot, outcome: FocusOutcome)?
+
+        for candidate in focusableCandidates {
+            let focusTarget = FocusTarget(
+                agent: candidate.provider,
+                process: candidate.process,
+                terminal: candidate.terminal,
+                terminalApp: candidate.terminalApp ?? .unknown,
+                workingDirectory: candidate.workingDirectory,
+                conversationId: candidate.sessionId
+            )
+            let outcome = focusCoordinator.focus(target: focusTarget)
+            if outcome.isFocused {
+                journal.recordFocusCursor(sessionId: candidate.id, revision: candidate.revision)
+                chosenSession = candidate
+                chosenOutcome = outcome
+                break
+            }
+            if firstFailure == nil {
+                firstFailure = (candidate, outcome)
+            }
+            skippedCount += 1
         }
 
+        let targetSession: SessionSnapshot
+        let outcome: FocusOutcome
+        if let chosenSession, let chosenOutcome {
+            targetSession = chosenSession
+            outcome = chosenOutcome
+        } else if let failure = firstFailure {
+            targetSession = failure.session
+            outcome = failure.outcome
+        } else {
+            // None of the attention sessions have verified focus available; report clearly.
+            targetSession = candidates[0]
+            let count = candidates.count
+            let summaryNote = count == 1
+                ? "Verified focus is unavailable for the attention session (\(targetSession.terminalApp?.displayName ?? "no terminal host"))."
+                : "Verified focus is unavailable for all \(count) sessions needing attention (top priority: \(targetSession.projectName))."
+            outcome = .unavailable(reason: summaryNote)
+        }
+
+        let reason = triageReason(for: targetSession)
         if jsonOutput {
             let payload = NextTargetJSON(
                 hasTarget: true,
@@ -1002,7 +1104,10 @@ public struct PerchCLI: Sendable {
         let header = style("[\(targetSession.characterId)] \(targetSession.projectName) (\(reason))", bold: true, color: useColor)
         switch outcome {
         case let .focused(destination):
-            return CLIResult(exitCode: 0, stdout: "\(header) -> Focused \(destination).\n")
+            let skipSuffix = skippedCount > 0
+                ? " (skipped \(skippedCount) unfocusable session\(skippedCount == 1 ? "" : "s"))"
+                : ""
+            return CLIResult(exitCode: 0, stdout: "\(header) -> Focused \(destination)\(skipSuffix).\n")
         case let .unavailable(msg):
             return CLIResult(exitCode: 1, stderr: "\(header) -> Focus unavailable: \(msg)\n")
         case let .ambiguous(msg):
@@ -1152,10 +1257,11 @@ public struct PerchCLI: Sendable {
                 i += 2
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch handoff <session-id | tty | project | character> [--to claude-code|codex|antigravity] [--json]
+                Usage: perch handoff [#index | session-id | tty | project | branch | label | character] [--to claude-code|codex|antigravity] [--json]
 
                 Generate a privacy-safe handoff brief (branch, milestones, git status/diff stat,
                 loop/collision warnings, and launch command) to continue work or ask another agent for review.
+                When exactly 1 live session is active, the session selector may be omitted.
 
                 """)
             default:
@@ -1167,21 +1273,31 @@ public struct PerchCLI: Sendable {
             }
         }
 
-        guard let query, !query.isEmpty else {
-            return CLIResult(exitCode: 2, stderr: "perch handoff: provide a session ID, TTY, project name, or character name.\n")
-        }
-
         let snapshot = await buildCurrentSnapshot()
-        let matches = matchingSessions(for: query, in: snapshot.sessions)
-        guard !matches.isEmpty else {
-            return CLIResult(exitCode: 1, stderr: "perch handoff: no live session matched '\(query)'.\n")
-        }
-        guard matches.count == 1 else {
-            return CLIResult(exitCode: 1, stderr: "perch handoff: \(matches.count) live sessions matched '\(query)'. Pass a specific session ID or TTY path.\n")
+        let targetSession: SessionSnapshot
+        if let query, !query.isEmpty {
+            let matches = matchingSessions(for: query, in: snapshot.listOrder)
+            guard !matches.isEmpty else {
+                return CLIResult(exitCode: 1, stderr: "perch handoff: no live session matched '\(query)'.\n")
+            }
+            guard matches.count == 1 else {
+                return CLIResult(exitCode: 1, stderr: "perch handoff: \(matches.count) live sessions matched '\(query)'. Pass a specific #index, session ID, or TTY path.\n")
+            }
+            targetSession = matches[0]
+        } else if snapshot.listOrder.count == 1 {
+            targetSession = snapshot.listOrder[0]
+        } else if snapshot.listOrder.isEmpty {
+            return CLIResult(exitCode: 1, stderr: "perch handoff: no live sessions active.\n")
+        } else {
+            return CLIResult(exitCode: 2, stderr: "perch handoff: \(snapshot.listOrder.count) live sessions active. Provide a #index, session ID, TTY, project, branch, label, or character name.\n")
         }
 
         let builder = HandoffBuilder(gitInspector: gitInspector)
-        let brief = builder.build(from: matches[0], targetProvider: targetAgent)
+        let brief = builder.build(
+            from: targetSession,
+            targetProvider: targetAgent,
+            availableAgents: configManager.detectedAgents()
+        )
         if jsonOutput {
             return CLIResult(exitCode: 0, stdout: encodeJSON(brief) + "\n")
         }
@@ -1199,7 +1315,7 @@ public struct PerchCLI: Sendable {
             case "--json": jsonOutput = true
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch focus <session-id | tty | project | character> [--json]
+                Usage: perch focus <#index | session-id | tty | project | branch | label | character> [--json]
 
                 Focus the verified terminal tab, tmux pane, or IDE window for a live session.
                 Never guesses if the session exited, changed TTY, or matched multiple windows.
@@ -1214,17 +1330,17 @@ public struct PerchCLI: Sendable {
         }
 
         guard let query, !query.isEmpty else {
-            return CLIResult(exitCode: 2, stderr: "perch focus: provide a session ID, TTY path, project name, or character name.\n")
+            return CLIResult(exitCode: 2, stderr: "perch focus: provide a #index, session ID, TTY path, project, branch, label, or character name.\n")
         }
 
         let snapshot = await buildCurrentSnapshot()
-        let matches = matchingSessions(for: query, in: snapshot.sessions)
+        let matches = matchingSessions(for: query, in: snapshot.listOrder)
 
         let outcome: FocusOutcome
         if matches.isEmpty {
             outcome = .unavailable(reason: "No live session matched '\(query)'; left the current window untouched.")
         } else if matches.count > 1 {
-            outcome = .ambiguous(reason: "\(matches.count) live sessions matched '\(query)'. Pass a specific session ID or TTY path; left the current window untouched.")
+            outcome = .ambiguous(reason: "\(matches.count) live sessions matched '\(query)'. Pass a specific #index, session ID, or TTY path; left the current window untouched.")
         } else {
             let session = matches[0]
             let target = FocusTarget(
@@ -1258,13 +1374,38 @@ public struct PerchCLI: Sendable {
     }
 
     private func matchingSessions(for query: String, in sessions: [SessionSnapshot]) -> [SessionSnapshot] {
+        // 1. 1-based `#index` selector matching `perch status` numbering.
+        if query.hasPrefix("#"), let index = Int(query.dropFirst()), index >= 1, index <= sessions.count {
+            return [sessions[index - 1]]
+        }
+
+        // 2. Exact session/launch/provider-session ID match (avoids prefix ambiguity like `s1` vs `s10`).
+        let exactIdMatches = sessions.filter {
+            $0.id == query || $0.launchId == query || $0.sessionId == query
+        }
+        if !exactIdMatches.isEmpty {
+            return exactIdMatches
+        }
+
+        // 3. Exact match on TTY, project name, character name, pinned custom label, or git branch.
         let lowerQuery = query.lowercased()
-        return sessions.filter {
-            $0.id == query ||
-            $0.launchId == query ||
-            $0.terminal == query ||
-            $0.projectName == query ||
-            $0.characterId.lowercased() == lowerQuery
+        let branchQuery = query.hasPrefix("@") ? String(query.dropFirst()).lowercased() : lowerQuery
+        let exactAttrMatches = sessions.filter { session in
+            session.terminal == query ||
+            session.projectName == query ||
+            session.characterId.lowercased() == lowerQuery ||
+            (session.customLabel?.lowercased() == lowerQuery) ||
+            (session.gitBranch?.lowercased() == branchQuery)
+        }
+        if !exactAttrMatches.isEmpty {
+            return exactAttrMatches
+        }
+
+        // 4. Case-insensitive prefix match on session/launch/provider-session ID (supports short IDs shown in `perch status`).
+        return sessions.filter { session in
+            session.id.lowercased().hasPrefix(lowerQuery) ||
+            session.launchId.lowercased().hasPrefix(lowerQuery) ||
+            session.sessionId.lowercased().hasPrefix(lowerQuery)
         }
     }
 
@@ -1417,11 +1558,12 @@ public struct PerchCLI: Sendable {
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
                 Usage:
-                  perch label <session-id | tty | project | character> <short task label> [--json]
-                  perch label <session-id | tty | project | character> --clear [--json]
+                  perch label [#index | session-id | tty | project | branch | label | character] <short task label> [--json]
+                  perch label [#index | session-id | tty | project | branch | label | character] --clear [--json]
 
                 Pin or clear a local-only task note (max 60 chars, stored mode 0600) so you can
                 tell parallel sessions in the same repo apart at a glance without storing prompts.
+                When exactly 1 live session is active, the session selector may be omitted.
 
                 """)
             default:
@@ -1432,31 +1574,60 @@ public struct PerchCLI: Sendable {
             }
         }
 
-        guard let query = positional.first, !query.isEmpty else {
-            return CLIResult(exitCode: 2, stderr: "perch label: provide a session ID, TTY, project name, or character name.\n")
-        }
-
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
         let labelText: String?
+
         if clearLabel {
             labelText = nil
+            if let query = positional.first, !query.isEmpty {
+                let matches = matchingSessions(for: query, in: snapshot.listOrder)
+                guard !matches.isEmpty else {
+                    return CLIResult(exitCode: 1, stderr: "perch label: no live session matched '\(query)'.\n")
+                }
+                guard matches.count == 1 else {
+                    return CLIResult(exitCode: 1, stderr: "perch label: \(matches.count) live sessions matched '\(query)'. Pass a specific #index, session ID, or TTY path.\n")
+                }
+                target = matches[0]
+            } else if snapshot.listOrder.count == 1 {
+                target = snapshot.listOrder[0]
+            } else if snapshot.listOrder.isEmpty {
+                return CLIResult(exitCode: 1, stderr: "perch label: no live sessions active to clear.\n")
+            } else {
+                return CLIResult(exitCode: 2, stderr: "perch label: \(snapshot.listOrder.count) live sessions active. Specify a #index, session ID, TTY, project, branch, label, or character before --clear.\n")
+            }
+        } else if positional.isEmpty {
+            return CLIResult(exitCode: 2, stderr: "perch label: provide a session selector and task label (or just \"<note>\" when 1 session is live), or pass --clear.\n")
+        } else if positional.count == 1 {
+            let trimmed = positional[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return CLIResult(exitCode: 2, stderr: "perch label: provide a non-empty task label or pass --clear.\n")
+            }
+            if snapshot.listOrder.count == 1 {
+                target = snapshot.listOrder[0]
+                labelText = String(trimmed.prefix(60))
+            } else if snapshot.listOrder.isEmpty {
+                return CLIResult(exitCode: 1, stderr: "perch label: no live sessions active to label.\n")
+            } else {
+                return CLIResult(exitCode: 2, stderr: "perch label: \(snapshot.listOrder.count) live sessions active. Specify a session first (e.g. `perch label #1 \"\(trimmed)\"`), or pass --clear.\n")
+            }
         } else {
+            let query = positional[0]
             let joined = positional.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !joined.isEmpty else {
                 return CLIResult(exitCode: 2, stderr: "perch label: provide a task label or pass --clear.\n")
             }
+            let matches = matchingSessions(for: query, in: snapshot.listOrder)
+            guard !matches.isEmpty else {
+                return CLIResult(exitCode: 1, stderr: "perch label: no live session matched '\(query)'.\n")
+            }
+            guard matches.count == 1 else {
+                return CLIResult(exitCode: 1, stderr: "perch label: \(matches.count) live sessions matched '\(query)'. Pass a specific #index, session ID, or TTY path.\n")
+            }
+            target = matches[0]
             labelText = String(joined.prefix(60))
         }
 
-        let snapshot = await buildCurrentSnapshot()
-        let matches = matchingSessions(for: query, in: snapshot.sessions)
-        guard !matches.isEmpty else {
-            return CLIResult(exitCode: 1, stderr: "perch label: no live session matched '\(query)'.\n")
-        }
-        guard matches.count == 1 else {
-            return CLIResult(exitCode: 1, stderr: "perch label: \(matches.count) live sessions matched '\(query)'. Pass a specific session ID or TTY path.\n")
-        }
-
-        let target = matches[0]
         journal.recordSessionLabel(sessionId: target.id, label: labelText)
 
         if jsonOutput {
@@ -1486,7 +1657,7 @@ public struct PerchCLI: Sendable {
           discover    Scan live Claude Code, Codex CLI, and Antigravity sessions
           status      Show active sessions, timers, pending approvals, loop alerts, and collisions
           next        Jump directly to the highest-priority session needing you
-          label       Pin or clear a local 3-word task note on a live session
+          label       Pin or clear a local task note (max 60 chars) on a live session
           insights    Analyze local approval wait times, thrash loops, and verification rates
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)

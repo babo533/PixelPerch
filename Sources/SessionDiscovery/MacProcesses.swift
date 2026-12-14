@@ -49,23 +49,41 @@ enum MacProcesses {
             as: UTF8.self
         )
 
-        let (arguments, envTerminalHint) = processArgumentsAndTerminalHint(pid: pid)
-        let cwd = workingDirectory(pid: pid)
-        let terminalApp: SessionCandidate.TerminalApp?
-        if envTerminalHint == .tmux {
-            terminalApp = .tmux
-        } else {
-            terminalApp = resolveTerminalApp(startingFromParent: pid_t(info.pbi_ppid), user: user) ?? envTerminalHint
-        }
+        // Skip expensive KERN_PROCARGS2 (up to 512KB alloc + env scan), PROC_PIDVNODEPATHINFO,
+        // and 10-hop ancestor walks for non-TTY background daemons and non-agent executables,
+        // while keeping lightweight LocalProcess metadata (parentPid + executablePath) for
+        // hook ancestor resolution and `--explain` diagnostics.
+        let shouldInspectDetails = SessionDiscovery.shouldInspectProcessDetails(
+            executablePath: executablePath,
+            terminal: terminal
+        )
 
-        // Re-verify process identity after inspecting path/argv/cwd to defend against PID reuse.
-        guard let current = processInfo(pid: pid),
-              current.pbi_uid == user,
-              current.pbi_status != UInt32(SZOMB),
-              current.pbi_start_tvsec == info.pbi_start_tvsec,
-              current.pbi_start_tvusec == info.pbi_start_tvusec,
-              current.e_tdev == info.e_tdev
-        else { return nil }
+        let arguments: [String]
+        let cwd: String?
+        let terminalApp: SessionCandidate.TerminalApp?
+        if shouldInspectDetails {
+            let (args, envTerminalHint) = processArgumentsAndTerminalHint(pid: pid)
+            arguments = args
+            cwd = workingDirectory(pid: pid)
+            if envTerminalHint == .tmux {
+                terminalApp = .tmux
+            } else {
+                terminalApp = resolveTerminalApp(startingFromParent: pid_t(info.pbi_ppid), user: user) ?? envTerminalHint
+            }
+
+            // Re-verify process identity after inspecting path/argv/cwd to defend against PID reuse.
+            guard let current = processInfo(pid: pid),
+                  current.pbi_uid == user,
+                  current.pbi_status != UInt32(SZOMB),
+                  current.pbi_start_tvsec == info.pbi_start_tvsec,
+                  current.pbi_start_tvusec == info.pbi_start_tvusec,
+                  current.e_tdev == info.e_tdev
+            else { return nil }
+        } else {
+            arguments = []
+            cwd = nil
+            terminalApp = nil
+        }
 
         return LocalProcess(
             identity: .init(
@@ -154,7 +172,7 @@ enum MacProcesses {
         guard succeeded else { return ([], nil) }
 
         let argc: Int32 = buffer.withUnsafeBytes { raw in
-            raw.load(as: Int32.self)
+            raw.loadUnaligned(as: Int32.self)
         }
         guard argc > 0 else { return ([], nil) }
 

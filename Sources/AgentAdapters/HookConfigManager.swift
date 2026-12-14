@@ -86,6 +86,7 @@ public struct HookConfigManager: Sendable {
         "SessionStart",
         "PreToolUse",
         "PostToolUse",
+        "PostToolUseFailure",
         "Notification",
         "PermissionRequest",
         "Stop",
@@ -741,8 +742,7 @@ public struct HookConfigManager: Sendable {
                 originalCommand: existingNotify.commandArgs
             )
             let backupBytes = try JSONEncoder().encode(backup)
-            try backupBytes.write(to: codexNotifyBackupURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: codexNotifyBackupURL.path)
+            try atomicWritePrivateFile(to: codexNotifyBackupURL, data: backupBytes, mode: mode_t(0o600))
 
             try writeCodexChainScript(originalCommand: existingNotify.commandArgs)
 
@@ -834,11 +834,14 @@ public struct HookConfigManager: Sendable {
         # Preserves your existing Codex notify hook while forwarding allowlisted metadata to Pixel Perch.
         status=0
         \(quotedOriginal) "$@" || status=$?
-        \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) "$@" >/dev/null 2>&1 || true
+        if [ "$#" -gt 0 ]; then
+          printf '%s' "$1" | \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) >/dev/null 2>&1 || true
+        else
+          \(quotedHelper) hook --provider codex --marker \(Self.managedMarker) >/dev/null 2>&1 || true
+        fi
         exit "$status"
-        """
-        try Data(script.utf8).write(to: codexChainScriptURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: codexChainScriptURL.path)
+        """ + "\n"
+        try atomicWritePrivateFile(to: codexChainScriptURL, data: Data(script.utf8), mode: mode_t(0o700))
     }
 
     private static func shellQuote(_ value: String) -> String {
@@ -902,38 +905,51 @@ public struct HookConfigManager: Sendable {
         return nil
     }
 
-    /// Parses a TOML array of single- or double-quoted strings (`["cmd", '--flag', "arg"]`).
+    /// Parses a TOML array of single- or double-quoted strings (`["cmd", '--flag', "arg"]`),
+    /// stripping inline `# ...` comments outside quoted strings so comments containing `[brackets]`
+    /// never break parsing.
     private static func parseTOMLStringArray(_ raw: String) -> [String]? {
-        guard let openBracket = raw.firstIndex(of: "["),
-              let closeBracket = raw.lastIndex(of: "]"),
-              openBracket < closeBracket
-        else { return nil }
+        let stripped = stripTOMLComments(raw)
+        var i = stripped.startIndex
+        while i < stripped.endIndex && stripped[i].isWhitespace {
+            i = stripped.index(after: i)
+        }
+        guard i < stripped.endIndex, stripped[i] == "[" else { return nil }
+        i = stripped.index(after: i)
 
-        let inner = raw[raw.index(after: openBracket)..<closeBracket]
         var items: [String] = []
-        var i = inner.startIndex
-        while i < inner.endIndex {
-            let ch = inner[i]
-            if ch.isWhitespace || ch == "," {
-                i = inner.index(after: i)
+        var closedArray = false
+        var expectingItemOrClose = true
+
+        while i < stripped.endIndex {
+            let ch = stripped[i]
+            if ch.isWhitespace {
+                i = stripped.index(after: i)
                 continue
             }
-            if ch == "#" {
-                while i < inner.endIndex && inner[i] != "\n" {
-                    i = inner.index(after: i)
+            if ch == "]" {
+                closedArray = true
+                i = stripped.index(after: i)
+                break
+            }
+            if !expectingItemOrClose {
+                if ch == "," {
+                    expectingItemOrClose = true
+                    i = stripped.index(after: i)
+                    continue
                 }
-                continue
+                return nil
             }
             if ch == "\"" {
-                i = inner.index(after: i)
+                i = stripped.index(after: i)
                 var value = ""
                 var closed = false
-                while i < inner.endIndex {
-                    let c = inner[i]
+                while i < stripped.endIndex {
+                    let c = stripped[i]
                     if c == "\\" {
-                        let next = inner.index(after: i)
-                        guard next < inner.endIndex else { return nil }
-                        let esc = inner[next]
+                        let next = stripped.index(after: i)
+                        guard next < stripped.endIndex else { return nil }
+                        let esc = stripped[next]
                         switch esc {
                         case "n": value.append("\n")
                         case "t": value.append("\t")
@@ -942,42 +958,99 @@ public struct HookConfigManager: Sendable {
                         case "\\": value.append("\\")
                         default: value.append(esc)
                         }
-                        i = inner.index(after: next)
+                        i = stripped.index(after: next)
                         continue
                     }
                     if c == "\"" {
                         closed = true
-                        i = inner.index(after: i)
+                        i = stripped.index(after: i)
                         break
                     }
                     value.append(c)
-                    i = inner.index(after: i)
+                    i = stripped.index(after: i)
                 }
                 guard closed else { return nil }
                 items.append(value)
+                expectingItemOrClose = false
                 continue
             }
             if ch == "'" {
-                i = inner.index(after: i)
+                i = stripped.index(after: i)
                 var value = ""
                 var closed = false
-                while i < inner.endIndex {
-                    let c = inner[i]
+                while i < stripped.endIndex {
+                    let c = stripped[i]
                     if c == "'" {
                         closed = true
-                        i = inner.index(after: i)
+                        i = stripped.index(after: i)
                         break
                     }
                     value.append(c)
-                    i = inner.index(after: i)
+                    i = stripped.index(after: i)
                 }
                 guard closed else { return nil }
                 items.append(value)
+                expectingItemOrClose = false
                 continue
             }
             return nil
         }
+
+        guard closedArray else { return nil }
+        while i < stripped.endIndex {
+            guard stripped[i].isWhitespace else { return nil }
+            i = stripped.index(after: i)
+        }
         return items
+    }
+
+    /// Strips `# ...` TOML comments outside single- and double-quoted strings while preserving newlines.
+    private static func stripTOMLComments(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        let chars = Array(text)
+        var i = 0
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+
+        while i < chars.count {
+            let ch = chars[i]
+            if inDouble {
+                result.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inSingle {
+                result.append(ch)
+                if ch == "'" {
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if ch == "#" {
+                while i < chars.count && chars[i] != "\n" {
+                    i += 1
+                }
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            }
+            result.append(ch)
+            i += 1
+        }
+        return result
     }
 
     private func hasUnmanagedRootKey(_ targetKey: String, in text: String) -> Bool {
@@ -1427,70 +1500,206 @@ public struct HookConfigManager: Sendable {
     // MARK: - Atomic IO & Permission Preservation
 
     private struct FileSnapshot {
+        let resolvedURL: URL
         let existed: Bool
         let data: Data?
-        let posixPermissions: NSNumber?
+        let targetMode: mode_t
+        let rawMode: mode_t?
+    }
+
+    /// Resolves symbolic links (including relative, chained, and dangling symlinks) so config
+    /// writes update the target file without destroying dotfiles symlinks (Stow, chezmoi, Nix).
+    private func resolveTargetURL(for url: URL) throws -> URL {
+        let fm = FileManager.default
+        var current = url
+        var visited = Set<String>()
+        for _ in 0..<16 {
+            var lst = stat()
+            guard lstat(current.path, &lst) == 0 else {
+                let parent = current.deletingLastPathComponent().resolvingSymlinksInPath()
+                return parent.appendingPathComponent(current.lastPathComponent)
+            }
+            let isSymlink = (lst.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+            if !isSymlink {
+                return current.resolvingSymlinksInPath()
+            }
+            guard visited.insert(current.path).inserted else {
+                throw HookConfigError.ioFailed(path: url.path, reason: "symbolic link loop detected")
+            }
+            let destination: String
+            do {
+                destination = try fm.destinationOfSymbolicLink(atPath: current.path)
+            } catch {
+                throw HookConfigError.ioFailed(path: url.path, reason: "could not resolve symlink: \(error.localizedDescription)")
+            }
+            if destination.hasPrefix("/") {
+                current = URL(fileURLWithPath: destination).standardizedFileURL
+            } else {
+                current = current.deletingLastPathComponent()
+                    .appendingPathComponent(destination)
+                    .standardizedFileURL
+            }
+        }
+        throw HookConfigError.ioFailed(path: url.path, reason: "too many levels of symbolic links")
+    }
+
+    private func verifyTargetWritable(resolvedURL: URL, displayPath: String, existed: Bool, rawMode: mode_t?) throws {
+        if existed {
+            let isReadOnlyMode = rawMode.map { ($0 & mode_t(0o222)) == 0 } ?? false
+            if isReadOnlyMode || access(resolvedURL.path, W_OK) != 0 {
+                throw HookConfigError.ioFailed(
+                    path: displayPath,
+                    reason: "target '\(resolvedURL.path)' is read-only (for example, Nix store or chmod 0444); left untouched"
+                )
+            }
+        }
+        let dir = resolvedURL.deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: dir.path) && access(dir.path, W_OK) != 0 {
+            throw HookConfigError.ioFailed(
+                path: displayPath,
+                reason: "target directory '\(dir.path)' is read-only; left untouched"
+            )
+        }
     }
 
     private func readSnapshotIfExists(url: URL) throws -> FileSnapshot {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            return FileSnapshot(existed: false, data: nil, posixPermissions: nil)
+        let resolvedURL = try resolveTargetURL(for: url)
+        var st = stat()
+        if stat(resolvedURL.path, &st) != 0 {
+            if errno == ENOENT {
+                return FileSnapshot(
+                    resolvedURL: resolvedURL,
+                    existed: false,
+                    data: nil,
+                    targetMode: mode_t(0o600),
+                    rawMode: nil
+                )
+            }
+            let err = String(cString: strerror(errno))
+            throw HookConfigError.ioFailed(path: url.path, reason: err)
         }
         do {
-            let data = try Data(contentsOf: url)
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            let perms = attrs[.posixPermissions] as? NSNumber
-            return FileSnapshot(existed: true, data: data, posixPermissions: perms)
+            let data = try Data(contentsOf: resolvedURL)
+            let rawMode = st.st_mode & mode_t(0o777)
+            // Read target stat() permissions (never lstat() on a symlink) and clamp to safe
+            // non-executable, non-group/world-writable bits (mode & 0o644).
+            let clamped = rawMode & mode_t(0o644)
+            let safeMode = (clamped & mode_t(0o600)) == mode_t(0o600) ? clamped : mode_t(0o600)
+            return FileSnapshot(
+                resolvedURL: resolvedURL,
+                existed: true,
+                data: data,
+                targetMode: safeMode,
+                rawMode: rawMode
+            )
         } catch {
             throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
         }
     }
 
     private func atomicWriteCheckingConcurrentEdit(url: URL, data: Data, original: FileSnapshot) throws {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        do {
-            if !fm.fileExists(atPath: dir.path) {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
-        } catch {
-            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
-        }
+        try verifyTargetWritable(
+            resolvedURL: original.resolvedURL,
+            displayPath: url.path,
+            existed: original.existed,
+            rawMode: original.rawMode
+        )
 
         // Re-check disk contents right before swapping to detect concurrent edits.
-        let existsNow = fm.fileExists(atPath: url.path)
+        var currentStat = stat()
+        let existsNow = (stat(original.resolvedURL.path, &currentStat) == 0)
         if original.existed != existsNow {
             throw HookConfigError.concurrentModification(path: url.path)
         }
         if original.existed {
-            let currentData = try? Data(contentsOf: url)
+            let currentData = try? Data(contentsOf: original.resolvedURL)
             if currentData != original.data {
                 throw HookConfigError.concurrentModification(path: url.path)
             }
         }
 
-        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).pixelperch.tmp.\(UUID().uuidString)")
-        do {
-            try data.write(to: tempURL, options: .atomic)
-            let targetPerms = original.posixPermissions ?? NSNumber(value: Int16(0o600))
-            try fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: tempURL.path)
+        try atomicWritePrivateFile(
+            to: original.resolvedURL,
+            data: data,
+            mode: original.targetMode,
+            displayPath: url.path
+        )
+    }
 
-            if existsNow {
-                if rename(tempURL.path, url.path) != 0 {
-                    let err = String(cString: strerror(errno))
-                    throw HookConfigError.ioFailed(path: url.path, reason: err)
-                }
-            } else {
-                try fm.moveItem(at: tempURL, to: url)
+    /// Atomically writes `data` to `targetURL` via POSIX `open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)`,
+    /// `fchmod`, and `rename()`, ensuring zero `0644` TOCTOU exposure window and preserving symlinks.
+    private func atomicWritePrivateFile(
+        to targetURL: URL,
+        data: Data,
+        mode: mode_t,
+        displayPath: String? = nil
+    ) throws {
+        let reportedPath = displayPath ?? targetURL.path
+        let resolvedTarget = try resolveTargetURL(for: targetURL)
+        let dir = resolvedTarget.deletingLastPathComponent()
+        let fm = FileManager.default
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
-            try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: url.path)
-        } catch let configErr as HookConfigError {
-            try? fm.removeItem(at: tempURL)
-            throw configErr
         } catch {
-            try? fm.removeItem(at: tempURL)
-            throw HookConfigError.ioFailed(path: url.path, reason: error.localizedDescription)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: error.localizedDescription)
+        }
+
+        let tempURL = dir.appendingPathComponent(".\(resolvedTarget.lastPathComponent).pixelperch.tmp.\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            let err = String(cString: strerror(errno))
+            throw HookConfigError.ioFailed(path: reportedPath, reason: "could not create temporary file: \(err)")
+        }
+
+        var fdOpen = true
+        func cleanup() {
+            if fdOpen {
+                _ = close(fd)
+                fdOpen = false
+            }
+            _ = unlink(tempURL.path)
+        }
+
+        let writeError: String? = data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress, rawBuffer.count > 0 else {
+                return nil
+            }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = write(fd, baseAddress.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return String(cString: strerror(errno))
+                }
+                totalWritten += written
+            }
+            return nil
+        }
+        if let writeError {
+            cleanup()
+            throw HookConfigError.ioFailed(path: reportedPath, reason: writeError)
+        }
+
+        if fchmod(fd, mode) != 0 {
+            let err = String(cString: strerror(errno))
+            cleanup()
+            throw HookConfigError.ioFailed(path: reportedPath, reason: "could not enforce file permissions: \(err)")
+        }
+
+        let closeResult = close(fd)
+        fdOpen = false
+        if closeResult != 0 {
+            let err = String(cString: strerror(errno))
+            _ = unlink(tempURL.path)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: err)
+        }
+
+        if rename(tempURL.path, resolvedTarget.path) != 0 {
+            let err = String(cString: strerror(errno))
+            _ = unlink(tempURL.path)
+            throw HookConfigError.ioFailed(path: reportedPath, reason: err)
         }
     }
 

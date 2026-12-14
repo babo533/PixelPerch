@@ -22,7 +22,12 @@ public struct TmuxFocusAdapter: FocusAdapter {
         runner: any CommandRunner = ProcessCommandRunner(),
         tmuxExecutable: String? = nil,
         tmuxSocket: String? = ProcessInfo.processInfo.environment["PIXEL_PERCH_TMUX_SOCKET"],
-        outerHostAdapters: [any FocusAdapter] = [AppleTerminalFocusAdapter(), ITerm2FocusAdapter()]
+        outerHostAdapters: [any FocusAdapter] = [
+            AppleTerminalFocusAdapter(),
+            ITerm2FocusAdapter(),
+            WezTermFocusAdapter(),
+            KittyFocusAdapter()
+        ]
     ) {
         self.runner = runner
         self.tmuxExecutable = tmuxExecutable ?? Self.findExecutable(named: "tmux", candidates: [
@@ -122,15 +127,18 @@ public struct TmuxFocusAdapter: FocusAdapter {
                 return .unavailable(reason: "tmux select-pane failed for \(match.paneId).")
             }
 
-            // If an attached tmux client exists on the server and is viewing a DIFFERENT session,
-            // switch it to `match.session`, then chain to the outer macOS terminal holding that client.
+            // Locate attached tmux clients (including optional activity timestamp & client PID for
+            // multi-client prioritization and kitty PID matching), switch client if the target session
+            // is detached, and chain to the outer terminal host holding that client.
             if let allClientsRes = try? runner.run(
                 executable: tmux,
-                arguments: baseArgs + ["list-clients", "-F", "#{client_tty}\t#{session_name}"]
+                arguments: baseArgs + ["list-clients", "-F", "#{client_tty}\t#{session_name}\t#{client_activity}\t#{client_pid}"]
             ), allClientsRes.exitCode == 0 {
                 struct ClientInfo {
                     let tty: String
                     let session: String
+                    let activity: Int64
+                    let pid: Int32?
                 }
                 let clients: [ClientInfo] = allClientsRes.stdout
                     .split(separator: "\n", omittingEmptySubsequences: true)
@@ -139,31 +147,38 @@ public struct TmuxFocusAdapter: FocusAdapter {
                         guard cols.count >= 2 else { return nil }
                         let ctty = cols[0].trimmingCharacters(in: .whitespacesAndNewlines)
                         guard SessionDiscovery.isValidTerminalPath(ctty) else { return nil }
-                        return ClientInfo(tty: ctty, session: cols[1])
+                        let activity = cols.count >= 3 ? (Int64(cols[2].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : 0
+                        let clientPid = cols.count >= 4 ? Int32(cols[3].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+                        return ClientInfo(tty: ctty, session: cols[1], activity: activity, pid: clientPid)
                     }
 
-                let targetClients = clients.filter { $0.session == match.session }
-                let chosenClientTTY: String?
-                if targetClients.count == 1 {
-                    chosenClientTTY = targetClients[0].tty
-                } else if targetClients.isEmpty && clients.count == 1 {
-                    let client = clients[0]
+                let targetClients = clients
+                    .filter { $0.session == match.session }
+                    .sorted { $0.activity > $1.activity }
+
+                let candidateClients: [ClientInfo]
+                if !targetClients.isEmpty {
+                    candidateClients = targetClients
+                } else if let bestClient = clients.max(by: { $0.activity < $1.activity }) {
                     _ = try? runner.run(
                         executable: tmux,
-                        arguments: baseArgs + ["switch-client", "-c", client.tty, "-t", match.session]
+                        arguments: baseArgs + ["switch-client", "-c", bestClient.tty, "-t", match.session]
                     )
-                    chosenClientTTY = client.tty
+                    candidateClients = [bestClient]
                 } else {
-                    chosenClientTTY = nil
+                    candidateClients = []
                 }
 
-                if let clientTTY = chosenClientTTY {
+                for client in candidateClients {
+                    let clientIdentity = client.pid.map {
+                        SessionCandidate.ProcessIdentity(pid: $0, startSeconds: 0, startMicroseconds: 0)
+                    }
                     for outer in outerHostAdapters {
                         for app in outer.supportedApps {
                             let outerTarget = FocusTarget(
                                 agent: target.agent,
-                                process: nil,
-                                terminal: clientTTY,
+                                process: clientIdentity,
+                                terminal: client.tty,
                                 terminalApp: app,
                                 workingDirectory: target.workingDirectory
                             )
@@ -214,15 +229,24 @@ public struct TmuxFocusAdapter: FocusAdapter {
 }
 
 /// Verified kitty window focus adapter using `kitty @ ls` and `kitty @ focus-window`.
-/// Matches strictly by verified PID (in window `pid` or `foreground_processes`) or unique cwd.
+/// Matches strictly by verified PID (in window `pid` or `foreground_processes`) or unique cwd,
+/// and raises the kitty macOS application window after CLI focus when running on macOS.
 public struct KittyFocusAdapter: FocusAdapter {
     public let supportedApps: Set<SessionCandidate.TerminalApp> = [.kitty]
     private let runner: any CommandRunner
     private let kittyExecutable: String?
+    private let isMacOS: Bool
 
     public init(
         runner: any CommandRunner = ProcessCommandRunner(),
-        kittyExecutable: String? = nil
+        kittyExecutable: String? = nil,
+        isMacOS: Bool = {
+            #if os(macOS)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) {
         self.runner = runner
         self.kittyExecutable = kittyExecutable ?? TmuxFocusAdapter.findExecutable(named: "kitty", candidates: [
@@ -231,6 +255,7 @@ public struct KittyFocusAdapter: FocusAdapter {
             "/usr/local/bin/kitty",
             "/usr/bin/kitty"
         ])
+        self.isMacOS = isMacOS
     }
 
     public func focus(target: FocusTarget) -> FocusOutcome {
@@ -295,6 +320,14 @@ public struct KittyFocusAdapter: FocusAdapter {
             guard focusRes.exitCode == 0 else {
                 return .unavailable(reason: "kitty focus-window failed for id:\(chosen[0]).")
             }
+            if isMacOS {
+                let activateScript = """
+                if application "kitty" is running then
+                    tell application "kitty" to activate
+                end if
+                """
+                _ = try? runner.run(executable: "/usr/bin/osascript", arguments: ["-e", activateScript])
+            }
             return .focused(destination: "kitty (window \(chosen[0]))")
         } catch {
             return .unavailable(reason: "Could not invoke kitty: \(error.localizedDescription)")
@@ -303,15 +336,24 @@ public struct KittyFocusAdapter: FocusAdapter {
 }
 
 /// Verified WezTerm pane focus adapter using `wezterm cli list --format json` and `wezterm cli activate-pane`.
-/// Matches strictly by verified `tty_name` (never guessing from active tabs).
+/// Matches strictly by verified `tty_name` (never guessing from active tabs), and raises the
+/// WezTerm macOS application window after CLI focus when running on macOS.
 public struct WezTermFocusAdapter: FocusAdapter {
     public let supportedApps: Set<SessionCandidate.TerminalApp> = [.wezterm]
     private let runner: any CommandRunner
     private let weztermExecutable: String?
+    private let isMacOS: Bool
 
     public init(
         runner: any CommandRunner = ProcessCommandRunner(),
-        weztermExecutable: String? = nil
+        weztermExecutable: String? = nil,
+        isMacOS: Bool = {
+            #if os(macOS)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) {
         self.runner = runner
         self.weztermExecutable = weztermExecutable ?? TmuxFocusAdapter.findExecutable(named: "wezterm", candidates: [
@@ -320,6 +362,7 @@ public struct WezTermFocusAdapter: FocusAdapter {
             "/usr/local/bin/wezterm",
             "/usr/bin/wezterm"
         ])
+        self.isMacOS = isMacOS
     }
 
     public func focus(target: FocusTarget) -> FocusOutcome {
@@ -363,6 +406,14 @@ public struct WezTermFocusAdapter: FocusAdapter {
             )
             guard activateRes.exitCode == 0 else {
                 return .unavailable(reason: "wezterm activate-pane failed for pane \(matchedPaneIds[0]).")
+            }
+            if isMacOS {
+                let activateScript = """
+                if application "WezTerm" is running then
+                    tell application "WezTerm" to activate
+                end if
+                """
+                _ = try? runner.run(executable: "/usr/bin/osascript", arguments: ["-e", activateScript])
             }
             return .focused(destination: "WezTerm (pane \(matchedPaneIds[0]), \(tty))")
         } catch {
