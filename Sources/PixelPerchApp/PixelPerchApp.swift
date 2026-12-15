@@ -2207,118 +2207,12 @@ struct NotchPerchView: View {
         }
 
         return VStack(spacing: 6) {
-            // Grassy island + Classic Crew stage
-            VStack(spacing: 0) {
-                HStack(alignment: .bottom, spacing: 10) {
-                    if model.showingNotchCustomizer {
-                        ForEach(ClassicCrewSprites.CharacterID.allCases, id: \.self) { character in
-                            Button {
-                                model.selectCharacterToCustomize(character)
-                            } label: {
-                                PixelSpriteView(
-                                    characterId: character.rawValue,
-                                    animationState: character == .fig ? .idle : .working,
-                                    reduceMotion: reduceMotion,
-                                    width: 50,
-                                    isHovered: model.customizingCharacter == character,
-                                    customization: model.customization(for: character)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .help("Customize \(model.displayName(for: character))")
-                        }
-                    } else if stageSessions.isEmpty {
-                        PixelSpriteView(
-                            characterId: "fig",
-                            animationState: .sleeping,
-                            reduceMotion: reduceMotion,
-                            width: 48,
-                            customization: model.customization(for: .fig)
-                        )
-                    } else {
-                        ForEach(stageSessions, id: \.id) { session in
-                            Button {
-                                model.selectedSessionId = session.id
-                                model.showingNotchSetup = false
-                                model.showingNotchCustomizer = false
-                                model.focus(session: session)
-                            } label: {
-                                PixelSpriteView(
-                                    characterId: session.characterId,
-                                    animationState: session.animationState,
-                                    reduceMotion: reduceMotion,
-                                    width: 50,
-                                    isHovered: model.hoveredSessionId == session.id || highlighted?.id == session.id,
-                                    customization: model.customization(for: session.characterId)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { hovering in
-                                if hovering {
-                                    model.hoveredSessionId = session.id
-                                    model.selectedSessionId = session.id
-                                } else if model.hoveredSessionId == session.id {
-                                    model.hoveredSessionId = nil
-                                }
-                            }
-                            .accessibilityLabel(session.accessibleStatusLabel)
-                        }
-                    }
-                }
-                .zIndex(2)
-
-                if model.showGrassPlatform {
-                    GrassyIslandView()
-                        .frame(width: 260)
-                        .offset(y: -2)
-                        .zIndex(1)
-                }
-            }
-            .padding(.top, 2)
+            notchStageSection(stageSessions: stageSessions, highlighted: highlighted)
 
             if !overflowSessions.isEmpty && !model.showingNotchSetup && !model.showingNotchCustomizer {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(overflowSessions, id: \.id) { session in
-                            let chipContext = session.customLabel ?? session.gitBranch.map { "@\($0)" }
-                            Button {
-                                model.selectedSessionId = session.id
-                                model.focus(session: session)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(sessionBadgeColor(for: session))
-                                        .frame(width: 6, height: 6)
-                                    Text(chipContext.map { "\(session.projectName) · \($0)" } ?? session.projectName)
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(Color.white)
-                                        .lineLimit(1)
-                                    Text(session.elapsedDurationString(at: now))
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundStyle(Color.white.opacity(0.6))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    (highlighted?.id == session.id ? Color.white.opacity(0.20) : Color.white.opacity(0.09))
-                                )
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { hovering in
-                                if hovering {
-                                    model.hoveredSessionId = session.id
-                                    model.selectedSessionId = session.id
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-                .frame(height: 28)
+                notchOverflowChipsSection(overflowSessions: overflowSessions, highlighted: highlighted, now: now)
             }
 
-            // Inline Customizer, Setup card, active session detail card, or onboarding card
             if model.showingNotchCustomizer {
                 notchCustomizeCrewCard
             } else if model.showingNotchSetup {
@@ -2330,72 +2224,198 @@ struct NotchPerchView: View {
                     hasAttentionTarget: hasAttentionTarget
                 )
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Quiet perch — no live sessions yet")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                    Text("Start Claude Code, Codex CLI, or Antigravity in your terminal or IDE and your crew will hop right onto the notch.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.68))
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 6) {
-                        if !model.hasAnyConnectedAgent {
-                            notchActionPill(title: "Connect Detected Agents", tint: Color.accentColor.opacity(0.85)) {
-                                model.connectDetectedAgents()
-                            }
-                        }
-                        notchActionPill(title: "Preview Demo Crew", tint: Color.white.opacity(0.16)) {
-                            model.previewDemoCrew = true
-                        }
-                        notchActionPill(title: "Customize Crew", tint: Color.white.opacity(0.14)) {
-                            model.showingNotchCustomizer = true
-                            model.isNotchPinnedOpen = true
-                            model.syncNotchVisualState()
-                        }
-                        Spacer(minLength: 4)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 11))
-                .padding(.horizontal, 14)
+                notchOnboardingCard
             }
 
-            // Footer: status banner / quick mode switch
-            HStack(spacing: 6) {
-                if let banner = model.lastStatusBanner {
-                    Text(banner)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(banner)
-                } else {
-                    Text(notchShortcutHint)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.45))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                HStack(spacing: 3) {
-                    ForEach(PerchDisplayMode.allCases) { mode in
-                        Button(mode.shortLabel) {
-                            model.displayMode = mode
+            notchFooterBar
+        }
+    }
+
+    private func notchStageSection(
+        stageSessions: [SessionSnapshot],
+        highlighted: SessionSnapshot?
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .bottom, spacing: 10) {
+                if model.showingNotchCustomizer {
+                    ForEach(ClassicCrewSprites.CharacterID.allCases, id: \.self) { character in
+                        Button {
+                            model.selectCharacterToCustomize(character)
+                        } label: {
+                            PixelSpriteView(
+                                characterId: character.rawValue,
+                                animationState: character == .fig ? .idle : .typing,
+                                reduceMotion: reduceMotion,
+                                width: 50,
+                                isHovered: model.customizingCharacter == character,
+                                customization: model.customization(for: character)
+                            )
                         }
-                        .font(.system(size: 9.5, weight: model.displayMode == mode ? .bold : .medium))
-                        .foregroundStyle(model.displayMode == mode ? Color.black : Color.white.opacity(0.70))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(model.displayMode == mode ? Color.white : Color.white.opacity(0.10))
-                        .clipShape(Capsule())
                         .buttonStyle(.plain)
+                        .help("Customize \(model.displayName(for: character))")
+                    }
+                } else if stageSessions.isEmpty {
+                    PixelSpriteView(
+                        characterId: "fig",
+                        animationState: .sleeping,
+                        reduceMotion: reduceMotion,
+                        width: 48,
+                        customization: model.customization(for: .fig)
+                    )
+                } else {
+                    ForEach(stageSessions, id: \.id) { session in
+                        Button {
+                            model.selectedSessionId = session.id
+                            model.showingNotchSetup = false
+                            model.showingNotchCustomizer = false
+                            model.focus(session: session)
+                        } label: {
+                            PixelSpriteView(
+                                characterId: session.characterId,
+                                animationState: session.animationState,
+                                reduceMotion: reduceMotion,
+                                width: 50,
+                                isHovered: model.hoveredSessionId == session.id || highlighted?.id == session.id,
+                                customization: model.customization(for: session.characterId)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            if hovering {
+                                model.hoveredSessionId = session.id
+                                model.selectedSessionId = session.id
+                            } else if model.hoveredSessionId == session.id {
+                                model.hoveredSessionId = nil
+                            }
+                        }
+                        .accessibilityLabel(session.accessibleStatusLabel)
+                    }
+                }
+            }
+            .zIndex(2)
+
+            if model.showGrassPlatform {
+                GrassyIslandView()
+                    .frame(width: 260)
+                    .offset(y: -2)
+                    .zIndex(1)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func notchOverflowChipsSection(
+        overflowSessions: [SessionSnapshot],
+        highlighted: SessionSnapshot?,
+        now: Date
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(overflowSessions, id: \.id) { session in
+                    let chipContext = session.customLabel ?? session.gitBranch.map { "@\($0)" }
+                    Button {
+                        model.selectedSessionId = session.id
+                        model.focus(session: session)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(sessionBadgeColor(for: session))
+                                .frame(width: 6, height: 6)
+                            Text(chipContext.map { "\(session.projectName) · \($0)" } ?? session.projectName)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                            Text(session.elapsedDurationString(at: now))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.6))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            (highlighted?.id == session.id ? Color.white.opacity(0.20) : Color.white.opacity(0.09))
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            model.hoveredSessionId = session.id
+                            model.selectedSessionId = session.id
+                        }
                     }
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
         }
+        .frame(height: 28)
+    }
+
+    private var notchOnboardingCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Quiet perch — no live sessions yet")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white)
+            Text("Start Claude Code, Codex CLI, or Antigravity in your terminal or IDE and your crew will hop right onto the notch.")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.68))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                if !model.hasAnyConnectedAgent {
+                    notchActionPill(title: "Connect Detected Agents", tint: Color.accentColor.opacity(0.85)) {
+                        model.connectDetectedAgents()
+                    }
+                }
+                notchActionPill(title: "Preview Demo Crew", tint: Color.white.opacity(0.16)) {
+                    model.previewDemoCrew = true
+                }
+                notchActionPill(title: "Customize Crew", tint: Color.white.opacity(0.14)) {
+                    model.showingNotchCustomizer = true
+                    model.isNotchPinnedOpen = true
+                    model.syncNotchVisualState()
+                }
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .padding(.horizontal, 14)
+    }
+
+    private var notchFooterBar: some View {
+        HStack(spacing: 6) {
+            if let banner = model.lastStatusBanner {
+                Text(banner)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.white.opacity(0.62))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(banner)
+            } else {
+                Text(notchShortcutHint)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 3) {
+                ForEach(PerchDisplayMode.allCases) { mode in
+                    Button(mode.shortLabel) {
+                        model.displayMode = mode
+                    }
+                    .font(.system(size: 9.5, weight: model.displayMode == mode ? .bold : .medium))
+                    .foregroundStyle(model.displayMode == mode ? Color.black : Color.white.opacity(0.70))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(model.displayMode == mode ? Color.white : Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
     private var notchCustomizeCrewCard: some View {
@@ -3370,7 +3390,7 @@ struct SessionPopoverView: View {
             HStack(spacing: 10) {
                 PixelSpriteView(
                     characterId: character.rawValue,
-                    animationState: character == .fig ? .idle : .working,
+                    animationState: character == .fig ? .idle : .typing,
                     reduceMotion: reduceMotion,
                     width: 48,
                     customization: current
