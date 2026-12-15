@@ -184,7 +184,25 @@ public struct DiscoveryReport: Codable, Equatable, Sendable {
     }
 }
 
-/// Read-only local process scanner that identifies live interactive Claude Code and Codex CLI sessions.
+/// Live OS scan metadata used by `SessionStore.reconcile(...)` to reliably retire closed sessions
+/// even when an agent exits abruptly without firing a `SessionEnd` hook.
+public struct LiveScanResult: Equatable, Sendable {
+    public let candidates: [SessionCandidate]
+    public let isAuthoritativeOSScan: Bool
+    public let isAntigravityHostRunning: Bool
+
+    public init(
+        candidates: [SessionCandidate],
+        isAuthoritativeOSScan: Bool,
+        isAntigravityHostRunning: Bool
+    ) {
+        self.candidates = candidates
+        self.isAuthoritativeOSScan = isAuthoritativeOSScan
+        self.isAntigravityHostRunning = isAntigravityHostRunning
+    }
+}
+
+/// Read-only local process scanner that identifies live interactive Claude Code, Codex CLI, and Antigravity sessions.
 public struct SessionDiscovery: Sendable {
     private let provider: any ProcessProvider
 
@@ -199,6 +217,21 @@ public struct SessionDiscovery: Sendable {
     public func scanWithDiagnostics() throws -> DiscoveryReport {
         let processes = try provider.snapshot()
         return Self.analyze(processes: processes)
+    }
+
+    public func scanLive() throws -> LiveScanResult {
+        let processes = try provider.snapshot()
+        let report = Self.analyze(processes: processes)
+        let agyRunning = processes.contains { proc in
+            let lower = proc.executablePath.lowercased()
+            let base = URL(fileURLWithPath: proc.executablePath).lastPathComponent.lowercased()
+            return lower.contains("antigravity") || base == "agy"
+        }
+        return LiveScanResult(
+            candidates: report.candidates,
+            isAuthoritativeOSScan: !processes.isEmpty,
+            isAntigravityHostRunning: agyRunning
+        )
     }
 
     public static func candidates(in processes: [LocalProcess]) -> [SessionCandidate] {

@@ -115,6 +115,8 @@ public struct PerchCLI: Sendable {
             return await runHook(args: Array(args.dropFirst()), stdinData: stdinData, stdinProvider: stdinProvider)
         case "focus":
             return await runFocus(args: Array(args.dropFirst()))
+        case "dismiss":
+            return await runDismiss(args: Array(args.dropFirst()))
         case "packs":
             return runPacks(args: Array(args.dropFirst()))
         case "customize":
@@ -845,8 +847,29 @@ public struct PerchCLI: Sendable {
     private func buildCurrentSnapshot() async -> ShelfSnapshot {
         let store = SessionStore()
         _ = await journal.replay(into: store)
-        if let discovered = try? discovery.scan() {
-            await store.reconcile(discovered: discovered)
+        if let scanResult = try? discovery.scanLive() {
+            let retired = await store.reconcile(
+                discovered: scanResult.candidates,
+                osProcessScanAuthoritative: scanResult.isAuthoritativeOSScan,
+                isAntigravityHostRunning: scanResult.isAntigravityHostRunning
+            )
+            let now = Date()
+            for closed in retired {
+                let tombstone = SessionEvent(
+                    eventId: "auto-end-\(closed.launchId)-\(Int(now.timeIntervalSince1970))",
+                    provider: closed.provider,
+                    sessionId: closed.sessionId,
+                    launchId: closed.launchId,
+                    kind: .sessionEnded,
+                    timestamp: now,
+                    process: closed.process,
+                    terminal: closed.terminal,
+                    terminalApp: closed.terminalApp,
+                    workingDirectory: closed.workingDirectory,
+                    projectName: closed.projectName
+                )
+                try? journal.append(tombstone)
+            }
         }
         for (sessionId, revision) in journal.loadFocusCursors() {
             await store.markFocused(sessionId: sessionId, displayedRevision: revision)
@@ -1375,6 +1398,106 @@ public struct PerchCLI: Sendable {
         }
     }
 
+    // MARK: - dismiss
+
+    private struct DismissResultJSON: Codable, Sendable {
+        let dismissedCount: Int
+        let dismissedIds: [String]
+    }
+
+    private func runDismiss(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var dismissAll = false
+        var query: String?
+
+        for arg in args {
+            switch arg {
+            case "--json":
+                jsonOutput = true
+            case "--all":
+                dismissAll = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage:
+                  perch dismiss <#index | session-id | tty | project | branch | label | character> [--json]
+                  perch dismiss --all [--json]
+
+                Manually dismiss a lingering session from the perch by writing a local sessionEnded tombstone.
+                Useful for IDE chats or tabs that closed silently without firing a SessionEnd hook.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch dismiss: unknown option '\(arg)'.\n")
+                }
+                if query != nil {
+                    return CLIResult(exitCode: 2, stderr: "perch dismiss: unexpected extra argument '\(arg)'.\n")
+                }
+                query = arg
+            }
+        }
+
+        if dismissAll && query != nil {
+            return CLIResult(exitCode: 2, stderr: "perch dismiss: pass either a session selector or --all, not both.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let targets: [SessionSnapshot]
+        if dismissAll {
+            targets = snapshot.listOrder
+        } else if let query, !query.isEmpty {
+            let matches = matchingSessions(for: query, in: snapshot.listOrder)
+            if matches.isEmpty {
+                return CLIResult(exitCode: 1, stderr: "perch dismiss: no active session matched '\(query)'.\n")
+            }
+            if matches.count > 1 {
+                return CLIResult(exitCode: 1, stderr: "perch dismiss: \(matches.count) sessions matched '\(query)'. Pass a specific #index, session ID, or --all.\n")
+            }
+            targets = matches
+        } else if snapshot.listOrder.count == 1 {
+            targets = snapshot.listOrder
+        } else {
+            return CLIResult(exitCode: 2, stderr: "perch dismiss: provide a #index, session ID, project, character name, or --all.\n")
+        }
+
+        let now = Date()
+        var dismissedIds: [String] = []
+        for session in targets {
+            let tombstone = SessionEvent(
+                eventId: "dismiss-\(UUID().uuidString)",
+                provider: session.provider,
+                sessionId: session.sessionId,
+                launchId: session.launchId,
+                kind: .sessionEnded,
+                timestamp: now,
+                process: session.process,
+                terminal: session.terminal,
+                terminalApp: session.terminalApp,
+                workingDirectory: session.workingDirectory,
+                projectName: session.projectName
+            )
+            do {
+                try journal.append(tombstone)
+                dismissedIds.append(session.id)
+            } catch {
+                return CLIResult(exitCode: 1, stderr: "perch dismiss: failed to record dismissal: \(error.localizedDescription)\n")
+            }
+        }
+
+        if jsonOutput {
+            let payload = DismissResultJSON(dismissedCount: dismissedIds.count, dismissedIds: dismissedIds)
+            return CLIResult(exitCode: 0, stdout: encodeJSON(payload) + "\n")
+        }
+
+        if dismissedIds.isEmpty {
+            return CLIResult(exitCode: 0, stdout: "No active sessions to dismiss.\n")
+        }
+        if dismissedIds.count == 1, let only = targets.first {
+            return CLIResult(exitCode: 0, stdout: "Dismissed \(only.projectName) (\(only.provider.displayName)).\n")
+        }
+        return CLIResult(exitCode: 0, stdout: "Dismissed \(dismissedIds.count) sessions.\n")
+    }
+
     private func matchingSessions(for query: String, in sessions: [SessionSnapshot]) -> [SessionSnapshot] {
         // 1. 1-based `#index` selector matching `perch status` numbering.
         if query.hasPrefix("#"), let index = Int(query.dropFirst()), index >= 1, index <= sessions.count {
@@ -1663,6 +1786,7 @@ public struct PerchCLI: Sendable {
           insights    Analyze local approval wait times, thrash loops, and verification rates
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)
+          dismiss     Manually dismiss a lingering session (or --all) with a persistent tombstone
           connect     Safely install user-scope hooks (--verify-before-stop, --chain for Codex)
           disconnect  Surgically remove only Pixel Perch hooks (restores chained Codex notify)
           doctor      Check hook health, discovery, focus support, and privacy setup

@@ -567,6 +567,104 @@ private struct MockFocusAdapter: FocusAdapter {
     #expect(resetPip.stdout.contains("[pip] Pip — theme=classic · accessory=none"))
 }
 
+private struct StaticOSProcessProvider: ProcessProvider {
+    let entries: [LocalProcess]
+    func snapshot() throws -> [LocalProcess] { entries }
+}
+
+@Test func cliAutoRetiresClosedSessionsWithTombstoneAndSupportsManualDismiss() async throws {
+    let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent("pp-cli-dismiss-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempHome) }
+
+    let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path]
+    let journal = LocalEventJournal(directoryURL: dataDir)
+
+    let oldTime = Date().addingTimeInterval(-120)
+    // Stale orphaned Claude hook session (its terminal/CLI already exited; no claude process in OS scan).
+    try journal.append(SessionEvent(
+        eventId: "dead-claude-1",
+        provider: .claudeCode,
+        sessionId: "dead-s1",
+        launchId: "dead-l1",
+        kind: .sessionStart,
+        timestamp: oldTime,
+        workingDirectory: "/tmp/closed-project",
+        projectName: "closed-project"
+    ))
+    // Active Antigravity IDE session while Antigravity host process is running.
+    try journal.append(SessionEvent(
+        eventId: "live-agy-1",
+        provider: .antigravity,
+        sessionId: "agy-s1",
+        launchId: "agy-l1",
+        kind: .sessionStart,
+        timestamp: Date().addingTimeInterval(-10),
+        workingDirectory: "/tmp/active-ide",
+        projectName: "active-ide"
+    ))
+
+    // Authoritative OS scan: shell + Antigravity host running, NO claude process.
+    let provider = StaticOSProcessProvider(entries: [
+        LocalProcess(
+            identity: SessionCandidate.ProcessIdentity(pid: 100, startSeconds: 1_760_000_000, startMicroseconds: 0),
+            parentPid: 1,
+            executablePath: "/bin/zsh",
+            arguments: ["-zsh"],
+            terminal: "/dev/ttys001",
+            workingDirectory: "/tmp"
+        ),
+        LocalProcess(
+            identity: SessionCandidate.ProcessIdentity(pid: 200, startSeconds: 1_760_000_001, startMicroseconds: 0),
+            parentPid: 1,
+            executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            arguments: ["Antigravity"],
+            terminal: nil,
+            workingDirectory: "/tmp/active-ide"
+        )
+    ])
+
+    let cli = PerchCLI(
+        processProvider: provider,
+        discovery: SessionDiscovery(provider: provider),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        environment: env
+    )
+
+    // `perch status` auto-retires the closed Claude session and persists a `.sessionEnded` tombstone,
+    // while keeping the live Antigravity IDE session.
+    let status1 = await cli.run(arguments: ["status"])
+    #expect(status1.exitCode == 0)
+    #expect(!status1.stdout.contains("closed-project"))
+    #expect(status1.stdout.contains("active-ide"))
+
+    let persistedEvents = journal.loadEvents()
+    #expect(persistedEvents.contains(where: { $0.kind == .sessionEnded && $0.launchId == "dead-l1" }))
+
+    // Even a fresh CLI with EmptyProcessProvider (restart / non-authoritative replay) does NOT resurrect closed-project!
+    let restartCLI = PerchCLI(
+        processProvider: EmptyProcessProvider(),
+        discovery: SessionDiscovery(provider: EmptyProcessProvider()),
+        configManager: HookConfigManager(homeDirectory: tempHome, environment: env, helperExecutablePath: "/usr/local/bin/perch"),
+        journal: journal,
+        environment: env
+    )
+    let statusAfterRestart = await restartCLI.run(arguments: ["status"])
+    #expect(!statusAfterRestart.stdout.contains("closed-project"))
+    #expect(statusAfterRestart.stdout.contains("active-ide"))
+
+    // Manual `perch dismiss #1 --json` dismisses the remaining Antigravity session persistently.
+    let dismissRes = await cli.run(arguments: ["dismiss", "#1", "--json"])
+    #expect(dismissRes.exitCode == 0)
+    #expect(dismissRes.stdout.contains("\"dismissedCount\" : 1"))
+
+    let statusFinal = await cli.run(arguments: ["status"])
+    #expect(statusFinal.exitCode == 0)
+    #expect(statusFinal.stdout.contains("0 active sessions"))
+}
+
 
 
 

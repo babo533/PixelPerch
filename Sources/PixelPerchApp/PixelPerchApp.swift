@@ -1518,14 +1518,50 @@ final class ShelfViewModel: ObservableObject {
         lastStatusBanner = "Copied worktree command to clipboard."
     }
 
+    func dismiss(session: SessionSnapshot) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            previewDemoCrew = false
+            lastStatusBanner = "Exited demo preview."
+            return
+        }
+        Task {
+            if let tombstone = await store.dismiss(sessionId: session.id) {
+                try? journal.append(tombstone)
+            }
+            lastStatusBanner = "Dismissed \(session.projectName)."
+            await refreshNow()
+        }
+    }
+
     func refreshNow() async {
         _ = await journal.replay(into: store)
         let scanner = self.discovery
-        let discovered: [SessionCandidate]? = await Task.detached(priority: .utility) {
-            try? scanner.scan()
+        let scanResult: LiveScanResult? = await Task.detached(priority: .utility) {
+            try? scanner.scanLive()
         }.value
-        if let discovered {
-            await store.reconcile(discovered: discovered)
+        if let scanResult {
+            let retired = await store.reconcile(
+                discovered: scanResult.candidates,
+                osProcessScanAuthoritative: scanResult.isAuthoritativeOSScan,
+                isAntigravityHostRunning: scanResult.isAntigravityHostRunning
+            )
+            let now = Date()
+            for closed in retired {
+                let tombstone = SessionEvent(
+                    eventId: "auto-end-\(closed.launchId)-\(Int(now.timeIntervalSince1970))",
+                    provider: closed.provider,
+                    sessionId: closed.sessionId,
+                    launchId: closed.launchId,
+                    kind: .sessionEnded,
+                    timestamp: now,
+                    process: closed.process,
+                    terminal: closed.terminal,
+                    terminalApp: closed.terminalApp,
+                    workingDirectory: closed.workingDirectory,
+                    projectName: closed.projectName
+                )
+                try? journal.append(tombstone)
+            }
         }
         for (sessionId, revision) in journal.loadFocusCursors() {
             await store.markFocused(sessionId: sessionId, displayedRevision: revision)
@@ -2878,6 +2914,19 @@ struct NotchPerchView: View {
                 }
 
                 Spacer(minLength: 0)
+
+                Button {
+                    model.dismiss(session: active)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .frame(width: 18, height: 18)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss closed session from perch")
             }
             .padding(.top, 2)
         }
@@ -3404,6 +3453,15 @@ struct CornerTabPerchView: View {
                     .clipShape(Capsule())
                     .buttonStyle(.plain)
                 Spacer(minLength: 2)
+                Button("Dismiss") { model.dismiss(session: active) }
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                    .help("Dismiss closed session from perch")
             }
         }
     }
@@ -3739,6 +3797,16 @@ struct SessionPopoverView: View {
                     .help("Pin a short local task note on this session")
 
                     Spacer()
+
+                    Button {
+                        model.dismiss(session: session)
+                    } label: {
+                        Label("Dismiss", systemImage: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Dismiss this session from the perch")
                 }
                 .padding(.horizontal, 10)
             }

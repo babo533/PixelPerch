@@ -768,6 +768,204 @@ import Testing
     #expect(journal.loadSessionLabels()["l-priv"] == "security audit")
 }
 
+@Test func reconcileBindsUnlinkedHooksByCwdAndRetiresClosedSessions() async {
+    let store = SessionStore()
+    let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+    // 1. Hook event arrives without TTY or OS process (typical `/bin/sh` hook runner).
+    await store.apply(SessionEvent(
+        eventId: "h-cwd-1",
+        provider: .claudeCode,
+        sessionId: "claude-s1",
+        launchId: "claude-launch-1",
+        kind: .toolStarted,
+        timestamp: t0,
+        process: nil,
+        terminal: nil,
+        terminalApp: nil,
+        workingDirectory: "/work/shop/",
+        projectName: "shop",
+        toolId: "t1",
+        activityHint: .runningTests
+    ))
+
+    let liveProc = SessionCandidate.ProcessIdentity(pid: 4201, startSeconds: 1_760_000_000, startMicroseconds: 0)
+    let candidate = SessionCandidate(
+        agent: .claudeCode,
+        process: liveProc,
+        terminal: "/dev/ttys004",
+        workingDirectory: "/work/shop",
+        projectName: "shop",
+        terminalApp: .iTerm2,
+        executablePath: "/usr/local/bin/claude"
+    )
+
+    // Reconcile binds the unlinked hook session to the live OS process instead of creating a duplicate.
+    let retiredWhileAlive = await store.reconcile(
+        discovered: [candidate],
+        at: t0.addingTimeInterval(2),
+        osProcessScanAuthoritative: true,
+        isAntigravityHostRunning: false
+    )
+    #expect(retiredWhileAlive.isEmpty)
+    let boundSnap = await store.snapshot(at: t0.addingTimeInterval(2))
+    #expect(boundSnap.sessions.count == 1)
+    #expect(boundSnap.sessions[0].process == liveProc)
+    #expect(boundSnap.sessions[0].terminal == "/dev/ttys004")
+
+    // When the user closes the terminal tab, the OS process vanishes -> session retires immediately and returns a tombstone target.
+    let retiredOnClose = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(4),
+        osProcessScanAuthoritative: true,
+        isAntigravityHostRunning: false
+    )
+    #expect(retiredOnClose.count == 1)
+    #expect(retiredOnClose[0].launchId == "claude-launch-1")
+    #expect((await store.snapshot(at: t0.addingTimeInterval(4))).sessions.isEmpty)
+
+    // 2. Unlinked Codex session with no matching live process:
+    //    - stays alive when scan is non-authoritative (unit test / fallback)
+    //    - stays alive inside the 6s grace window
+    //    - retires automatically once silence >= 6s on an authoritative scan.
+    await store.apply(SessionEvent(
+        eventId: "codex-orphan-1",
+        provider: .codex,
+        sessionId: "codex-s1",
+        launchId: "codex-launch-1",
+        kind: .turnCompleted,
+        timestamp: t0.addingTimeInterval(10),
+        workingDirectory: "/work/api"
+    ))
+    let nonAuthRetired = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(100),
+        osProcessScanAuthoritative: false
+    )
+    #expect(nonAuthRetired.isEmpty)
+    #expect((await store.snapshot()).sessions.count == 1)
+
+    let withinGraceRetired = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(13),
+        osProcessScanAuthoritative: true,
+        unlinkedCLIGraceSeconds: 6.0
+    )
+    #expect(withinGraceRetired.isEmpty)
+
+    let afterGraceRetired = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(17),
+        osProcessScanAuthoritative: true,
+        unlinkedCLIGraceSeconds: 6.0
+    )
+    #expect(afterGraceRetired.count == 1)
+    #expect(afterGraceRetired[0].launchId == "codex-launch-1")
+    #expect((await store.snapshot()).sessions.isEmpty)
+
+    // 3. Antigravity IDE session: stays alive while host runs and recently active,
+    //    retires when host closes (after grace) or when quiet past idle timeout.
+    await store.apply(SessionEvent(
+        eventId: "agy-1",
+        provider: .antigravity,
+        sessionId: "agy-conv-1",
+        launchId: "agy-launch-1",
+        kind: .turnCompleted,
+        timestamp: t0.addingTimeInterval(20),
+        workingDirectory: "/work/mobile"
+    ))
+    let agyHostAlive = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(40),
+        osProcessScanAuthoritative: true,
+        isAntigravityHostRunning: true,
+        unbackedIDEIdleTimeoutSeconds: 900.0
+    )
+    #expect(agyHostAlive.isEmpty)
+
+    let agyHostQuit = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(41),
+        osProcessScanAuthoritative: true,
+        isAntigravityHostRunning: false
+    )
+    #expect(agyHostQuit.count == 1)
+    #expect(agyHostQuit[0].launchId == "agy-launch-1")
+
+    await store.apply(SessionEvent(
+        eventId: "agy-2",
+        provider: .antigravity,
+        sessionId: "agy-conv-2",
+        launchId: "agy-launch-2",
+        kind: .turnCompleted,
+        timestamp: t0.addingTimeInterval(50),
+        workingDirectory: "/work/web"
+    ))
+    let agyIdleRetired = await store.reconcile(
+        discovered: [],
+        at: t0.addingTimeInterval(50 + 905),
+        osProcessScanAuthoritative: true,
+        isAntigravityHostRunning: true,
+        unbackedIDEIdleTimeoutSeconds: 900.0
+    )
+    #expect(agyIdleRetired.count == 1)
+    #expect(agyIdleRetired[0].launchId == "agy-launch-2")
+
+    // 4. SessionEnd with different launchId matches by sessionId and blocks late resurrection.
+    await store.apply(SessionEvent(
+        eventId: "se-start",
+        provider: .claudeCode,
+        sessionId: "shared-sess-id",
+        launchId: "orig-launch",
+        kind: .sessionStart,
+        timestamp: t0.addingTimeInterval(100),
+        workingDirectory: "/work/core"
+    ))
+    await store.apply(SessionEvent(
+        eventId: "se-end",
+        provider: .claudeCode,
+        sessionId: "shared-sess-id",
+        launchId: "different-hook-launch",
+        kind: .sessionEnded,
+        timestamp: t0.addingTimeInterval(105),
+        workingDirectory: "/work/core"
+    ))
+    #expect((await store.snapshot()).sessions.isEmpty)
+    let lateAccepted = await store.apply(SessionEvent(
+        eventId: "se-late",
+        provider: .claudeCode,
+        sessionId: "shared-sess-id",
+        launchId: "orig-launch",
+        kind: .turnCompleted,
+        timestamp: t0.addingTimeInterval(106),
+        workingDirectory: "/work/core"
+    ))
+    #expect(!lateAccepted)
+    #expect((await store.snapshot()).sessions.isEmpty)
+
+    // 5. Manual dismiss returns a .sessionEnded tombstone that prevents resurrection on replay.
+    let startEv = SessionEvent(
+        eventId: "man-1",
+        provider: .antigravity,
+        sessionId: "man-s1",
+        launchId: "man-l1",
+        kind: .sessionStart,
+        timestamp: t0.addingTimeInterval(200),
+        workingDirectory: "/work/docs"
+    )
+    await store.apply(startEv)
+    let tombstone = await store.dismiss(sessionId: "man-l1", at: t0.addingTimeInterval(210))
+    #expect(tombstone?.kind == .sessionEnded)
+    #expect((await store.snapshot()).sessions.isEmpty)
+
+    let replayed = SessionStore()
+    await replayed.apply(startEv)
+    if let tombstone {
+        await replayed.apply(tombstone)
+    }
+    #expect((await replayed.snapshot()).sessions.isEmpty)
+}
+
 
 
 
