@@ -36,12 +36,15 @@ final class QuietPerchPanel: NSPanel {
     }
 }
 
-/// Manages the optional compact corner floating perch window (Pip, Moss, Fig, Sunny on their grassy island),
-/// showing or hiding it immediately without ever activating the app or moving any user window.
+/// Manages the floating corner perch window (both full Corner Island and compact Corner Tab modes),
+/// showing, resizing, or corner-snapping it immediately without ever activating the app or moving user windows.
 @MainActor
 final class FloatingPerchController {
     private var panel: QuietPerchPanel?
     private var isVisible: Bool = false
+    private var activeMode: PerchDisplayMode = .cornerIsland
+    private var activeAnchor: CornerAnchor = .bottomRight
+    private var isTabExpanded: Bool = false
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
 
     init() {
@@ -62,14 +65,30 @@ final class FloatingPerchController {
         }
     }
 
-    func setVisible(_ visible: Bool, model: ShelfViewModel) {
+    func setVisible(
+        _ visible: Bool,
+        mode: PerchDisplayMode = .cornerIsland,
+        anchor: CornerAnchor = .bottomRight,
+        tabExpanded: Bool = false,
+        snapToAnchor: Bool = false,
+        model: ShelfViewModel
+    ) {
+        let modeChanged = (activeMode != mode) || (activeAnchor != anchor) || (isTabExpanded != tabExpanded)
         isVisible = visible
+        activeMode = mode
+        activeAnchor = anchor
+        isTabExpanded = tabExpanded
+
         if visible {
+            let targetFrame = Self.frame(for: mode, anchor: anchor, tabExpanded: tabExpanded)
             if panel == nil {
-                let frame = Self.defaultCornerFrame()
-                let created = QuietPerchPanel(contentRect: frame)
-                created.contentView = NSHostingView(rootView: FloatingPerchIslandView(model: model))
+                let created = QuietPerchPanel(contentRect: targetFrame)
+                let hosting = NSHostingView(rootView: FloatingCornerRootView(model: model))
+                hosting.sizingOptions = []
+                created.contentView = hosting
                 panel = created
+            } else if snapToAnchor || modeChanged {
+                panel?.setFrame(targetFrame, display: true)
             } else {
                 repositionIfNeeded()
             }
@@ -79,26 +98,48 @@ final class FloatingPerchController {
         }
     }
 
+    func updateCornerLayout(mode: PerchDisplayMode, anchor: CornerAnchor, tabExpanded: Bool) {
+        activeMode = mode
+        activeAnchor = anchor
+        isTabExpanded = tabExpanded
+        guard isVisible, let panel else { return }
+        let targetFrame = Self.frame(for: mode, anchor: anchor, tabExpanded: tabExpanded)
+        if !panel.frame.equalTo(targetFrame) {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+
     private func repositionIfNeeded() {
         guard isVisible, let panel else { return }
         let isOnAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(panel.frame) }
         if !isOnAnyScreen {
-            panel.setFrame(Self.defaultCornerFrame(), display: true)
+            panel.setFrame(Self.frame(for: activeMode, anchor: activeAnchor, tabExpanded: isTabExpanded), display: true)
         }
     }
 
-    private static func defaultCornerFrame() -> NSRect {
-        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        // Generous frame so the speech bubble, top border, drop shadows, hover hops,
-        // and full 176x17 grassy island are never clipped by window bounds.
-        let width: CGFloat = 384
-        let height: CGFloat = 295
-        let origin = NSPoint(
-            x: screenFrame.maxX - width - 16,
-            y: screenFrame.minY + 12
+    private static func frame(
+        for mode: PerchDisplayMode,
+        anchor: CornerAnchor,
+        tabExpanded: Bool
+    ) -> NSRect {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let visibleRect = NotchRect(
+            x: Double(vf.origin.x),
+            y: Double(vf.origin.y),
+            width: Double(vf.size.width),
+            height: Double(vf.size.height)
         )
-        return NSRect(origin: origin, size: NSSize(width: width, height: height))
+        let size: (Double, Double) = {
+            switch mode {
+            case .cornerTab:
+                return tabExpanded ? (332, 226) : (312, 58)
+            default:
+                return (384, 326)
+            }
+        }()
+        let anchored = anchor.frame(in: visibleRect, width: size.0, height: size.1, insetX: 16, insetY: 12)
+        return NSRect(x: anchored.x, y: anchored.y, width: anchored.width, height: anchored.height)
     }
 }
 
@@ -667,13 +708,16 @@ struct GrassyIslandView: View {
 private final class HotkeyCallbackBox: @unchecked Sendable {
     let onNextSession: @MainActor @Sendable () -> Void
     let onJumpBack: @MainActor @Sendable () -> Void
+    let onCycleMode: @MainActor @Sendable () -> Void
 
     init(
         onNextSession: @escaping @MainActor @Sendable () -> Void,
-        onJumpBack: @escaping @MainActor @Sendable () -> Void
+        onJumpBack: @escaping @MainActor @Sendable () -> Void,
+        onCycleMode: @escaping @MainActor @Sendable () -> Void
     ) {
         self.onNextSession = onNextSession
         self.onJumpBack = onJumpBack
+        self.onCycleMode = onCycleMode
     }
 
     @MainActor
@@ -683,13 +727,15 @@ private final class HotkeyCallbackBox: @unchecked Sendable {
             onNextSession()
         case 2:
             onJumpBack()
+        case 3:
+            onCycleMode()
         default:
             break
         }
     }
 }
 
-/// Registers system-wide macOS hotkeys (`⌃⌥Space` for Next Session, `⌃⌥B` for Jump Back)
+/// Registers system-wide macOS hotkeys (`⌃⌥Space` Next Session, `⌃⌥B` Jump Back, `⌃⌥M` Cycle Mode)
 /// using Carbon `RegisterEventHotKey`, working globally without Accessibility permission.
 @MainActor
 final class GlobalHotkeyManager {
@@ -697,6 +743,7 @@ final class GlobalHotkeyManager {
 
     nonisolated(unsafe) private var nextHotKeyRef: EventHotKeyRef?
     nonisolated(unsafe) private var jumpBackHotKeyRef: EventHotKeyRef?
+    nonisolated(unsafe) private var cycleModeHotKeyRef: EventHotKeyRef?
     nonisolated(unsafe) private var handlerRef: EventHandlerRef?
     nonisolated(unsafe) private var callbackBox: HotkeyCallbackBox?
 
@@ -707,6 +754,9 @@ final class GlobalHotkeyManager {
         if let jumpBackHotKeyRef {
             UnregisterEventHotKey(jumpBackHotKeyRef)
         }
+        if let cycleModeHotKeyRef {
+            UnregisterEventHotKey(cycleModeHotKeyRef)
+        }
         if let handlerRef {
             RemoveEventHandler(handlerRef)
         }
@@ -716,10 +766,15 @@ final class GlobalHotkeyManager {
     @discardableResult
     func registerShortcuts(
         onNextSession: @escaping @MainActor @Sendable () -> Void,
-        onJumpBack: @escaping @MainActor @Sendable () -> Void
-    ) -> (nextRegistered: Bool, jumpBackRegistered: Bool) {
+        onJumpBack: @escaping @MainActor @Sendable () -> Void,
+        onCycleMode: @escaping @MainActor @Sendable () -> Void
+    ) -> (nextRegistered: Bool, jumpBackRegistered: Bool, cycleModeRegistered: Bool) {
         unregister()
-        let box = HotkeyCallbackBox(onNextSession: onNextSession, onJumpBack: onJumpBack)
+        let box = HotkeyCallbackBox(
+            onNextSession: onNextSession,
+            onJumpBack: onJumpBack,
+            onCycleMode: onCycleMode
+        )
         self.callbackBox = box
 
         var eventType = EventTypeSpec(
@@ -755,7 +810,7 @@ final class GlobalHotkeyManager {
             Unmanaged.passUnretained(box).toOpaque(),
             &handlerRef
         )
-        guard installStatus == noErr else { return (false, false) }
+        guard installStatus == noErr else { return (false, false, false) }
 
         let nextID = EventHotKeyID(signature: Self.signature, id: 1)
         let nextStatus = RegisterEventHotKey(
@@ -776,7 +831,17 @@ final class GlobalHotkeyManager {
             0,
             &jumpBackHotKeyRef
         )
-        return (nextStatus == noErr, jumpBackStatus == noErr)
+
+        let cycleModeID = EventHotKeyID(signature: Self.signature, id: 3)
+        let cycleModeStatus = RegisterEventHotKey(
+            UInt32(kVK_ANSI_M),
+            UInt32(controlKey | optionKey),
+            cycleModeID,
+            GetApplicationEventTarget(),
+            0,
+            &cycleModeHotKeyRef
+        )
+        return (nextStatus == noErr, jumpBackStatus == noErr, cycleModeStatus == noErr)
     }
 
     func unregister() {
@@ -787,6 +852,10 @@ final class GlobalHotkeyManager {
         if let jumpBackHotKeyRef {
             UnregisterEventHotKey(jumpBackHotKeyRef)
             self.jumpBackHotKeyRef = nil
+        }
+        if let cycleModeHotKeyRef {
+            UnregisterEventHotKey(cycleModeHotKeyRef)
+            self.cycleModeHotKeyRef = nil
         }
         if let handlerRef {
             RemoveEventHandler(handlerRef)
@@ -799,6 +868,8 @@ final class GlobalHotkeyManager {
 @MainActor
 final class ShelfViewModel: ObservableObject {
     private static let displayModeDefaultsKey = "PixelPerch.displayMode"
+    private static let cornerAnchorDefaultsKey = "PixelPerch.cornerAnchor"
+    private static let notchBehaviorDefaultsKey = "PixelPerch.notchBehaviorMode"
     private static let legacyFloatingPerchDefaultsKey = "PixelPerch.showFloatingPerch"
     private static let notificationsDefaultsKey = "PixelPerch.notifyOnEscalations"
     private static let hideInFullScreenDefaultsKey = "PixelPerch.hideInFullScreen"
@@ -848,7 +919,42 @@ final class ShelfViewModel: ObservableObject {
     @Published var displayMode: PerchDisplayMode {
         didSet {
             UserDefaults.standard.set(displayMode.rawValue, forKey: Self.displayModeDefaultsKey)
-            applyDisplayMode()
+            if displayMode != .cornerTab {
+                isCornerTabExpanded = false
+            }
+            applyDisplayMode(snapCorner: true)
+        }
+    }
+    @Published var cornerAnchor: CornerAnchor {
+        didSet {
+            UserDefaults.standard.set(cornerAnchor.rawValue, forKey: Self.cornerAnchorDefaultsKey)
+            if displayMode == .cornerIsland || displayMode == .cornerTab {
+                floatingController.updateCornerLayout(
+                    mode: displayMode,
+                    anchor: cornerAnchor,
+                    tabExpanded: isCornerTabExpanded
+                )
+            }
+        }
+    }
+    @Published var notchBehaviorMode: NotchBehaviorMode {
+        didSet {
+            UserDefaults.standard.set(notchBehaviorMode.rawValue, forKey: Self.notchBehaviorDefaultsKey)
+            if notchBehaviorMode == .compactFlanks {
+                isNotchHovered = false
+            }
+            syncNotchVisualState()
+        }
+    }
+    @Published var isCornerTabExpanded: Bool = false {
+        didSet {
+            if displayMode == .cornerTab {
+                floatingController.updateCornerLayout(
+                    mode: .cornerTab,
+                    anchor: cornerAnchor,
+                    tabExpanded: isCornerTabExpanded
+                )
+            }
         }
     }
     @Published var notchMetrics: NotchDisplayMetrics
@@ -867,6 +973,7 @@ final class ShelfViewModel: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var hotkeyRegistered: Bool = false
     @Published var jumpBackHotkeyRegistered: Bool = false
+    @Published var cycleModeHotkeyRegistered: Bool = false
     @Published var activeArtPack: LoadedArtPack = ArtPackLoader.builtInPack
 
     private let store = SessionStore()
@@ -921,6 +1028,20 @@ final class ShelfViewModel: ObservableObject {
             self.displayMode = .menuBarOnly
         } else {
             self.displayMode = PerchDisplayMode.defaultMode(hasHardwareNotch: initialMetrics.hasHardwareNotch)
+        }
+
+        if let savedCornerRaw = UserDefaults.standard.string(forKey: Self.cornerAnchorDefaultsKey),
+           let savedCorner = CornerAnchor(rawValue: savedCornerRaw) {
+            self.cornerAnchor = savedCorner
+        } else {
+            self.cornerAnchor = .bottomRight
+        }
+
+        if let savedBehaviorRaw = UserDefaults.standard.string(forKey: Self.notchBehaviorDefaultsKey),
+           let savedBehavior = NotchBehaviorMode(rawValue: savedBehaviorRaw) {
+            self.notchBehaviorMode = savedBehavior
+        } else {
+            self.notchBehaviorMode = .autoHover
         }
 
         let savedHideFullScreen = UserDefaults.standard.object(forKey: Self.hideInFullScreenDefaultsKey) as? Bool
@@ -1029,10 +1150,43 @@ final class ShelfViewModel: ObservableObject {
             },
             onJumpBack: { [weak self] in
                 self?.jumpBack()
+            },
+            onCycleMode: { [weak self] in
+                self?.cycleDisplayMode()
             }
         )
         hotkeyRegistered = status.nextRegistered
         jumpBackHotkeyRegistered = status.jumpBackRegistered
+        cycleModeHotkeyRegistered = status.cycleModeRegistered
+    }
+
+    func cycleDisplayMode() {
+        displayMode = displayMode.nextMode()
+        lastStatusBanner = "Mode → \(displayMode.displayName)"
+    }
+
+    func cycleCornerAnchor() {
+        cornerAnchor = cornerAnchor.nextCorner()
+        lastStatusBanner = "Corner → \(cornerAnchor.displayName)"
+    }
+
+    func cycleNotchBehaviorMode() {
+        notchBehaviorMode = notchBehaviorMode.nextBehavior()
+        if notchBehaviorMode == .alwaysExpanded {
+            isNotchPinnedOpen = true
+        } else if notchBehaviorMode == .compactFlanks {
+            isNotchPinnedOpen = false
+            isNotchHovered = false
+            notchController.suppressHoverUntilPointerLeaves()
+        } else {
+            isNotchPinnedOpen = false
+        }
+        syncNotchVisualState()
+        lastStatusBanner = "Notch → \(notchBehaviorMode.displayName)"
+    }
+
+    func toggleCornerTabExpanded() {
+        isCornerTabExpanded.toggle()
     }
 
     func markFirstRunWelcomeShown() {
@@ -1118,7 +1272,7 @@ final class ShelfViewModel: ObservableObject {
         }
     }
 
-    func applyDisplayMode() {
+    func applyDisplayMode(snapCorner: Bool = false) {
         let activeSnap = displayedSnapshot
         switch displayMode {
         case .notch:
@@ -1133,13 +1287,20 @@ final class ShelfViewModel: ObservableObject {
                 sessionCount: activeSnap.sessions.count,
                 hasOverflow: activeSnap.sessions.count > 4
             )
-        case .cornerIsland:
+        case .cornerIsland, .cornerTab:
             isNotchHovered = false
             isNotchPinnedOpen = false
             showingNotchSetup = false
             showingNotchCustomizer = false
             notchController.setVisible(false, model: self, visualState: .collapsed, sessionCount: 0, hasOverflow: false)
-            floatingController.setVisible(true, model: self)
+            floatingController.setVisible(
+                true,
+                mode: displayMode,
+                anchor: cornerAnchor,
+                tabExpanded: displayMode == .cornerTab ? isCornerTabExpanded : false,
+                snapToAnchor: snapCorner,
+                model: self
+            )
         case .menuBarOnly:
             isNotchHovered = false
             isNotchPinnedOpen = false
@@ -1153,6 +1314,9 @@ final class ShelfViewModel: ObservableObject {
     func toggleNotchPinned() {
         isNotchPinnedOpen.toggle()
         if !isNotchPinnedOpen {
+            if notchBehaviorMode == .alwaysExpanded {
+                notchBehaviorMode = .autoHover
+            }
             showingNotchSetup = false
             showingNotchCustomizer = false
         }
@@ -1162,6 +1326,9 @@ final class ShelfViewModel: ObservableObject {
     func dismissNotchPeek() {
         if shouldShowFirstRunWelcome {
             markFirstRunWelcomeShown()
+        }
+        if notchBehaviorMode == .alwaysExpanded {
+            notchBehaviorMode = .autoHover
         }
         notchController.suppressHoverUntilPointerLeaves()
         dismissedEscalationSignature = notchStateController.escalationSignature(for: displayedSnapshot)
@@ -1197,7 +1364,8 @@ final class ShelfViewModel: ObservableObject {
             isHovered: isNotchHovered,
             isPinnedOpen: isNotchPinnedOpen,
             dismissedEscalationSignature: dismissedEscalationSignature,
-            showWelcomePeek: shouldShowFirstRunWelcome
+            showWelcomePeek: shouldShowFirstRunWelcome,
+            behaviorMode: notchBehaviorMode
         )
     }
 
@@ -2130,6 +2298,17 @@ struct NotchPerchView: View {
                         .foregroundStyle(attentionCount > 0 ? Color(red: 1.0, green: 0.56, blue: 0.53) : Color.white.opacity(0.78))
                         .lineLimit(1)
                 }
+                Button(model.notchBehaviorMode.shortLabel) {
+                    model.cycleNotchBehaviorMode()
+                }
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.78))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Color.white.opacity(0.12))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .help("Notch mode: \(model.notchBehaviorMode.displayName) (click to switch Hover / Open / Flanks)")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 14)
@@ -2537,6 +2716,33 @@ struct NotchPerchView: View {
                 }
             }
 
+            HStack(spacing: 4) {
+                Text("Notch")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.60))
+                ForEach(NotchBehaviorMode.allCases) { behavior in
+                    Button(behavior.shortLabel) {
+                        model.notchBehaviorMode = behavior
+                        if behavior == .alwaysExpanded {
+                            model.isNotchPinnedOpen = true
+                        } else if behavior == .compactFlanks {
+                            model.isNotchPinnedOpen = false
+                            model.isNotchHovered = false
+                        }
+                        model.syncNotchVisualState()
+                    }
+                    .font(.system(size: 9.5, weight: model.notchBehaviorMode == behavior ? .bold : .medium))
+                    .foregroundStyle(model.notchBehaviorMode == behavior ? Color.black : Color.white.opacity(0.78))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(model.notchBehaviorMode == behavior ? Color.white : Color.white.opacity(0.12))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                    .help(behavior.displayName)
+                }
+                Spacer(minLength: 4)
+            }
+
             HStack(spacing: 12) {
                 Toggle("Hide in full-screen", isOn: $model.hideInFullScreen)
                     .toggleStyle(.checkbox)
@@ -2896,12 +3102,341 @@ struct FloatingPerchIslandView: View {
                     .offset(y: -2)
                     .zIndex(1)
             }
+
+            islandModeDockBar
+                .padding(.top, 5)
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
-        .padding(.bottom, 12)
+        .padding(.bottom, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 5)
+    }
+
+    private var islandModeDockBar: some View {
+        HStack(spacing: 4) {
+            ForEach(PerchDisplayMode.allCases) { mode in
+                Button(mode.shortLabel) {
+                    model.displayMode = mode
+                }
+                .font(.system(size: 9.5, weight: model.displayMode == mode ? .bold : .medium))
+                .foregroundStyle(model.displayMode == mode ? Color.black : Color.white.opacity(0.78))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(model.displayMode == mode ? Color.white : Color.white.opacity(0.12))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .help("Switch to \(mode.displayName) (⌃⌥M)")
+            }
+            Divider()
+                .frame(height: 11)
+                .overlay(Color.white.opacity(0.22))
+            Button(model.cornerAnchor.shortSymbol) {
+                model.cycleCornerAnchor()
+            }
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(Color.white.opacity(0.85))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.12))
+            .clipShape(Capsule())
+            .buttonStyle(.plain)
+            .help("Move corner position: \(model.cornerAnchor.displayName)")
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.78))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .clipShape(Capsule())
+    }
+}
+
+/// Switches the floating corner panel seamlessly between full Corner Island and compact Corner Tab modes.
+struct FloatingCornerRootView: View {
+    @ObservedObject var model: ShelfViewModel
+
+    var body: some View {
+        if model.displayMode == .cornerTab {
+            CornerTabPerchView(model: model)
+        } else {
+            FloatingPerchIslandView(model: model)
+        }
+    }
+}
+
+/// Ultra-compact floating Corner Tab pill docked cleanly in any screen corner,
+/// showing live mini crew sprites, attention status, Jump-Back, corner snapping,
+/// and 1-click switching across Notch / Island / Tab / Bar modes.
+struct CornerTabPerchView: View {
+    @ObservedObject var model: ShelfViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let snap = model.displayedSnapshot
+        let ordered = snap.listOrder.isEmpty ? snap.sessions : snap.listOrder
+        let highlighted = ordered.first(where: { $0.id == model.selectedSessionId }) ?? ordered.first
+        let isTopCorner = (model.cornerAnchor == .topLeft || model.cornerAnchor == .topRight)
+
+        VStack(spacing: 6) {
+            if isTopCorner {
+                compactPillBar(ordered: ordered)
+                if model.isCornerTabExpanded {
+                    expandedTabCard(highlighted: highlighted)
+                }
+                Spacer(minLength: 0)
+            } else {
+                Spacer(minLength: 0)
+                if model.isCornerTabExpanded {
+                    expandedTabCard(highlighted: highlighted)
+                }
+                compactPillBar(ordered: ordered)
+            }
+        }
+        .padding(4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func compactPillBar(ordered: [SessionSnapshot]) -> some View {
+        let visible = Array(ordered.prefix(3))
+        let overflowCount = max(0, ordered.count - visible.count)
+        let attentionCount = ordered.filter(\.needsAttention).count
+
+        return HStack(spacing: 6) {
+            Button {
+                model.toggleCornerTabExpanded()
+            } label: {
+                HStack(spacing: 5) {
+                    if visible.isEmpty {
+                        PixelSpriteView(
+                            characterId: "fig",
+                            animationState: .sleeping,
+                            reduceMotion: true,
+                            width: 22,
+                            customization: model.customization(for: .fig)
+                        )
+                    } else {
+                        HStack(spacing: 2) {
+                            ForEach(visible, id: \.id) { session in
+                                PixelSpriteView(
+                                    characterId: session.characterId,
+                                    animationState: session.animationState,
+                                    reduceMotion: true,
+                                    width: 22,
+                                    customization: model.customization(for: session.characterId)
+                                )
+                            }
+                        }
+                    }
+                    if overflowCount > 0 {
+                        Text("+\(overflowCount)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.white.opacity(0.18))
+                            .clipShape(Capsule())
+                    }
+                    Text(attentionCount > 0 ? "\(attentionCount) alert" : (ordered.isEmpty ? "Quiet" : "\(ordered.count) live"))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(attentionCount > 0 ? Color(red: 1.0, green: 0.54, blue: 0.52) : Color.white.opacity(0.84))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+            .help(model.isCornerTabExpanded ? "Collapse corner tab" : "Expand corner tab")
+
+            Spacer(minLength: 2)
+
+            if attentionCount > 0 {
+                Button("Next") {
+                    model.focusNextAttention()
+                }
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Color.accentColor.opacity(0.75))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .help("Jump to next session needing attention (⌃⌥Space)")
+            }
+
+            Button("Notch") {
+                model.displayMode = .notch
+            }
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(0.85))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(Color.white.opacity(0.14))
+            .clipShape(Capsule())
+            .buttonStyle(.plain)
+            .help("Dock back into Dynamic Notch (⌃⌥M)")
+
+            Button(model.cornerAnchor.shortSymbol) {
+                model.cycleCornerAnchor()
+            }
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(Color.white.opacity(0.80))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.10))
+            .clipShape(Capsule())
+            .buttonStyle(.plain)
+            .help("Move corner: \(model.cornerAnchor.displayName)")
+
+            Button {
+                model.toggleCornerTabExpanded()
+            } label: {
+                Image(systemName: model.isCornerTabExpanded ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.68))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.88))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+        .clipShape(Capsule())
+        .shadow(color: Color.black.opacity(0.28), radius: 8, x: 0, y: 4)
+    }
+
+    private func expandedTabCard(highlighted: SessionSnapshot?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let active = highlighted {
+                tabActiveSessionSection(active)
+            } else {
+                HStack(spacing: 6) {
+                    Text("No live agent sessions yet")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.88))
+                    Spacer()
+                    Button("Demo Crew") {
+                        model.previewDemoCrew = true
+                    }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.accentColor.opacity(0.70))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.14))
+
+            tabModeSwitcherRow
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.90))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 5)
+    }
+
+    private func tabActiveSessionSection(_ active: SessionSnapshot) -> some View {
+        let now = Date()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                PixelSpriteView(
+                    characterId: active.characterId,
+                    animationState: active.animationState,
+                    reduceMotion: reduceMotion,
+                    width: 34,
+                    customization: model.customization(for: active.characterId)
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(active.projectName)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                        if let branch = active.gitBranch {
+                            Text("@\(branch)")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.60))
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(active.digestSummary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .lineLimit(2)
+                    Text("\(model.displayName(for: active.characterId)) · \(active.provider.displayName) · \(active.elapsedDurationString(at: now))")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+                Spacer(minLength: 2)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                model.focus(session: active)
+            }
+
+            HStack(spacing: 5) {
+                if let backTarget = model.jumpBackTarget {
+                    Button("Back ↩") { model.jumpBack() }
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.16))
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                        .help("Return to \(backTarget.localizedName) (⌃⌥B)")
+                }
+                Button("Focus ↗") { model.focus(session: active) }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.accentColor.opacity(0.65))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                Button("Handoff") { model.copyHandoff(for: active) }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.14))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                Spacer(minLength: 2)
+            }
+        }
+    }
+
+    private var tabModeSwitcherRow: some View {
+        HStack(spacing: 4) {
+            ForEach(PerchDisplayMode.allCases) { mode in
+                Button(mode.shortLabel) {
+                    model.displayMode = mode
+                }
+                .font(.system(size: 9.5, weight: model.displayMode == mode ? .bold : .medium))
+                .foregroundStyle(model.displayMode == mode ? Color.black : Color.white.opacity(0.78))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(model.displayMode == mode ? Color.white : Color.white.opacity(0.12))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 4)
+            ForEach(CornerAnchor.allCases) { anchor in
+                Button(anchor.shortSymbol) {
+                    model.cornerAnchor = anchor
+                }
+                .font(.system(size: 10, weight: model.cornerAnchor == anchor ? .bold : .regular))
+                .foregroundStyle(model.cornerAnchor == anchor ? Color.black : Color.white.opacity(0.74))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(model.cornerAnchor == anchor ? Color.white : Color.white.opacity(0.10))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+                .help(anchor.displayName)
+            }
+        }
     }
 }
 
@@ -3275,6 +3810,42 @@ struct SessionPopoverView: View {
                     .labelsHidden()
                     .controlSize(.small)
 
+                    if model.displayMode == .notch {
+                        HStack(spacing: 6) {
+                            Text("Notch style")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Notch Style", selection: $model.notchBehaviorMode) {
+                                ForEach(NotchBehaviorMode.allCases) { behavior in
+                                    Text(behavior.shortLabel).tag(behavior)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.mini)
+                            .frame(width: 170)
+                        }
+                    }
+
+                    if model.displayMode == .cornerIsland || model.displayMode == .cornerTab {
+                        HStack(spacing: 6) {
+                            Text("Corner")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Corner", selection: $model.cornerAnchor) {
+                                ForEach(CornerAnchor.allCases) { anchor in
+                                    Text(anchor.shortSymbol).tag(anchor)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.mini)
+                            .frame(width: 150)
+                        }
+                    }
+
                     Toggle("Hide notch in full-screen apps & screen shares", isOn: $model.hideInFullScreen)
                         .toggleStyle(.switch)
                         .controlSize(.mini)
@@ -3353,6 +3924,24 @@ struct SessionPopoverView: View {
                             .controlSize(.mini)
                         }
                         Text(model.jumpBackHotkeyRegistered ? "⌃⌥B" : "Menu bar")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+
+                    HStack {
+                        Text("Cycle Notch / Island / Tab / Bar")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Switch") {
+                            model.cycleDisplayMode()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Text(model.cycleModeHotkeyRegistered ? "⌃⌥M" : "Menu bar")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)

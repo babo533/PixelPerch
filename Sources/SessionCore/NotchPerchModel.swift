@@ -4,6 +4,7 @@ import Foundation
 public enum PerchDisplayMode: String, Codable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {
     case notch = "notch"
     case cornerIsland = "corner-island"
+    case cornerTab = "corner-tab"
     case menuBarOnly = "menu-bar-only"
 
     public var id: String { rawValue }
@@ -14,6 +15,8 @@ public enum PerchDisplayMode: String, Codable, CaseIterable, Equatable, Hashable
             return "Dynamic Notch"
         case .cornerIsland:
             return "Corner Island"
+        case .cornerTab:
+            return "Corner Tab"
         case .menuBarOnly:
             return "Menu Bar Only"
         }
@@ -24,16 +27,121 @@ public enum PerchDisplayMode: String, Codable, CaseIterable, Equatable, Hashable
         case .notch:
             return "Notch"
         case .cornerIsland:
-            return "Corner"
+            return "Island"
+        case .cornerTab:
+            return "Tab"
         case .menuBarOnly:
-            return "Menu Bar"
+            return "Bar"
         }
+    }
+
+    /// Cycles cleanly through all 4 display modes (`Notch -> Island -> Tab -> Bar -> Notch`).
+    public func nextMode() -> PerchDisplayMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .notch }
+        return all[(idx + 1) % all.count]
     }
 
     /// Defaults to Dynamic Notch on MacBooks with a physical camera notch,
     /// and Corner Island on external/non-notch displays.
     public static func defaultMode(hasHardwareNotch: Bool) -> PerchDisplayMode {
         hasHardwareNotch ? .notch : .cornerIsland
+    }
+}
+
+/// Behavior sub-mode when Pixel Perch is docked inside the MacBook notch.
+public enum NotchBehaviorMode: String, CaseIterable, Codable, Equatable, Hashable, Identifiable, Sendable {
+    case autoHover = "auto-hover"
+    case alwaysExpanded = "always-expanded"
+    case compactFlanks = "compact-flanks"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .autoHover: return "Hover"
+        case .alwaysExpanded: return "Open"
+        case .compactFlanks: return "Flanks"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .autoHover: return "Hover to Expand"
+        case .alwaysExpanded: return "Always Expanded"
+        case .compactFlanks: return "Compact Flanks Only"
+        }
+    }
+
+    public func nextBehavior() -> NotchBehaviorMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .autoHover }
+        return all[(idx + 1) % all.count]
+    }
+}
+
+/// Screen corner anchor for Corner Island and Corner Tab modes.
+public enum CornerAnchor: String, CaseIterable, Codable, Equatable, Hashable, Identifiable, Sendable {
+    case bottomRight = "bottom-right"
+    case bottomLeft = "bottom-left"
+    case topLeft = "top-left"
+    case topRight = "top-right"
+
+    public var id: String { rawValue }
+
+    public var shortSymbol: String {
+        switch self {
+        case .bottomRight: return "↘"
+        case .bottomLeft: return "↙"
+        case .topLeft: return "↖"
+        case .topRight: return "↗"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .bottomRight: return "Bottom Right"
+        case .bottomLeft: return "Bottom Left"
+        case .topLeft: return "Top Left"
+        case .topRight: return "Top Right"
+        }
+    }
+
+    public func nextCorner() -> CornerAnchor {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .bottomRight }
+        return all[(idx + 1) % all.count]
+    }
+
+    /// Computes a clamped screen-coordinate frame anchored cleanly inside `visibleFrame`.
+    public func frame(
+        in visibleFrame: NotchRect,
+        width: Double,
+        height: Double,
+        insetX: Double = 16,
+        insetY: Double = 12
+    ) -> NotchRect {
+        let clampedW = min(max(0, width), max(0, visibleFrame.width))
+        let clampedH = min(max(0, height), max(0, visibleFrame.height))
+        let x: Double
+        let y: Double
+        switch self {
+        case .bottomRight:
+            x = visibleFrame.maxX - clampedW - insetX
+            y = visibleFrame.minY + insetY
+        case .bottomLeft:
+            x = visibleFrame.minX + insetX
+            y = visibleFrame.minY + insetY
+        case .topLeft:
+            x = visibleFrame.minX + insetX
+            y = visibleFrame.maxY - clampedH - insetY
+        case .topRight:
+            x = visibleFrame.maxX - clampedW - insetX
+            y = visibleFrame.maxY - clampedH - insetY
+        }
+        let clampedX = min(max(x, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - clampedW))
+        let clampedY = min(max(y, visibleFrame.minY), max(visibleFrame.minY, visibleFrame.maxY - clampedH))
+        return NotchRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
     }
 }
 
@@ -261,14 +369,16 @@ public struct NotchStateController: Sendable {
         isHovered: Bool,
         isPinnedOpen: Bool,
         dismissedEscalationSignature: String?,
-        showWelcomePeek: Bool = false
+        showWelcomePeek: Bool = false,
+        behaviorMode: NotchBehaviorMode = .autoHover
     ) -> NotchVisualState {
         Self.targetState(
             snapshot: snapshot,
             isHovered: isHovered,
             isPinnedOpen: isPinnedOpen,
             dismissedEscalationSignature: dismissedEscalationSignature,
-            showWelcomePeek: showWelcomePeek
+            showWelcomePeek: showWelcomePeek,
+            behaviorMode: behaviorMode
         )
     }
 
@@ -285,19 +395,30 @@ public struct NotchStateController: Sendable {
         isHovered: Bool,
         isPinnedOpen: Bool,
         dismissedEscalationSignature: String?,
-        showWelcomePeek: Bool = false
+        showWelcomePeek: Bool = false,
+        behaviorMode: NotchBehaviorMode = .autoHover
     ) -> NotchVisualState {
-        if isPinnedOpen || isHovered {
+        switch behaviorMode {
+        case .alwaysExpanded:
             return .expanded
+        case .compactFlanks:
+            if isPinnedOpen {
+                return .expanded
+            }
+            return .collapsed
+        case .autoHover:
+            if isPinnedOpen || isHovered {
+                return .expanded
+            }
+            if let signature = escalationSignature(for: snapshot),
+               signature != dismissedEscalationSignature {
+                return .peeking
+            }
+            if showWelcomePeek && snapshot.sessions.isEmpty {
+                return .peeking
+            }
+            return .collapsed
         }
-        if let signature = escalationSignature(for: snapshot),
-           signature != dismissedEscalationSignature {
-            return .peeking
-        }
-        if showWelcomePeek && snapshot.sessions.isEmpty {
-            return .peeking
-        }
-        return .collapsed
     }
 
     /// Returns the highest-priority escalating session (`pendingApproval` > `loopAlert` > `collisionWarning`),

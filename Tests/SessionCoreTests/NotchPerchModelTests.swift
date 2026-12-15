@@ -67,12 +67,38 @@ private func makeShelf(
 
     #expect(PerchDisplayMode.notch.displayName == "Dynamic Notch")
     #expect(PerchDisplayMode.cornerIsland.displayName == "Corner Island")
+    #expect(PerchDisplayMode.cornerTab.displayName == "Corner Tab")
     #expect(PerchDisplayMode.menuBarOnly.displayName == "Menu Bar Only")
-    #expect(PerchDisplayMode.allCases == [.notch, .cornerIsland, .menuBarOnly])
+    #expect(PerchDisplayMode.allCases == [.notch, .cornerIsland, .cornerTab, .menuBarOnly])
 
-    let encoded = try JSONEncoder().encode(PerchDisplayMode.notch)
+    // Cycling walks all 4 modes cleanly and wraps around.
+    #expect(PerchDisplayMode.notch.nextMode() == .cornerIsland)
+    #expect(PerchDisplayMode.cornerIsland.nextMode() == .cornerTab)
+    #expect(PerchDisplayMode.cornerTab.nextMode() == .menuBarOnly)
+    #expect(PerchDisplayMode.menuBarOnly.nextMode() == .notch)
+
+    // Corner anchors compute exact clamped frames across all 4 corners.
+    let visible = NotchRect(x: 0, y: 0, width: 1440, height: 875)
+    let br = CornerAnchor.bottomRight.frame(in: visible, width: 280, height: 48)
+    let bl = CornerAnchor.bottomLeft.frame(in: visible, width: 280, height: 48)
+    let tl = CornerAnchor.topLeft.frame(in: visible, width: 280, height: 48)
+    let tr = CornerAnchor.topRight.frame(in: visible, width: 280, height: 48)
+    #expect(br.maxX == 1424 && br.minY == 12)
+    #expect(bl.minX == 16 && bl.minY == 12)
+    #expect(tl.minX == 16 && tl.maxY == 863)
+    #expect(tr.maxX == 1424 && tr.maxY == 863)
+    #expect(CornerAnchor.bottomRight.nextCorner() == .bottomLeft)
+
+    // Within-notch behavior sub-modes.
+    let quietShelf = makeShelf(sessions: [makeSession(id: "s1")])
+    #expect(NotchStateController.targetState(snapshot: quietShelf, isHovered: false, isPinnedOpen: false, dismissedEscalationSignature: nil, behaviorMode: .alwaysExpanded) == .expanded)
+    #expect(NotchStateController.targetState(snapshot: quietShelf, isHovered: true, isPinnedOpen: false, dismissedEscalationSignature: nil, behaviorMode: .compactFlanks) == .collapsed)
+    #expect(NotchStateController.targetState(snapshot: quietShelf, isHovered: false, isPinnedOpen: true, dismissedEscalationSignature: nil, behaviorMode: .compactFlanks) == .expanded)
+    #expect(NotchBehaviorMode.autoHover.nextBehavior() == .alwaysExpanded)
+
+    let encoded = try JSONEncoder().encode(PerchDisplayMode.cornerTab)
     let decoded = try JSONDecoder().decode(PerchDisplayMode.self, from: encoded)
-    #expect(decoded == .notch)
+    #expect(decoded == .cornerTab)
 }
 
 @Test func notchMetricsDetectsHardwareNotchAndComputesLayoutFrames() {
