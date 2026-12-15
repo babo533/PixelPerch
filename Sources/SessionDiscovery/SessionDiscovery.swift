@@ -184,7 +184,25 @@ public struct DiscoveryReport: Codable, Equatable, Sendable {
     }
 }
 
-/// Read-only local process scanner that identifies live interactive Claude Code and Codex CLI sessions.
+/// Live OS scan metadata used by `SessionStore.reconcile(...)` to reliably retire closed sessions
+/// even when an agent exits abruptly without firing a `SessionEnd` hook.
+public struct LiveScanResult: Equatable, Sendable {
+    public let candidates: [SessionCandidate]
+    public let isAuthoritativeOSScan: Bool
+    public let isAntigravityHostRunning: Bool
+
+    public init(
+        candidates: [SessionCandidate],
+        isAuthoritativeOSScan: Bool,
+        isAntigravityHostRunning: Bool
+    ) {
+        self.candidates = candidates
+        self.isAuthoritativeOSScan = isAuthoritativeOSScan
+        self.isAntigravityHostRunning = isAntigravityHostRunning
+    }
+}
+
+/// Read-only local process scanner that identifies live interactive Claude Code, Codex CLI, and Antigravity sessions.
 public struct SessionDiscovery: Sendable {
     private let provider: any ProcessProvider
 
@@ -199,6 +217,21 @@ public struct SessionDiscovery: Sendable {
     public func scanWithDiagnostics() throws -> DiscoveryReport {
         let processes = try provider.snapshot()
         return Self.analyze(processes: processes)
+    }
+
+    public func scanLive() throws -> LiveScanResult {
+        let processes = try provider.snapshot()
+        let report = Self.analyze(processes: processes)
+        let agyRunning = processes.contains { proc in
+            let lower = proc.executablePath.lowercased()
+            let base = URL(fileURLWithPath: proc.executablePath).lastPathComponent.lowercased()
+            return lower.contains("antigravity") || base == "agy"
+        }
+        return LiveScanResult(
+            candidates: report.candidates,
+            isAuthoritativeOSScan: !processes.isEmpty,
+            isAntigravityHostRunning: agyRunning
+        )
     }
 
     public static func candidates(in processes: [LocalProcess]) -> [SessionCandidate] {
@@ -412,6 +445,39 @@ public struct SessionDiscovery: Sendable {
     }
 
     private static let runtimeExecutables: Set<String> = ["node", "nodejs", "bun", "deno"]
+
+    /// Fast pre-filter before running expensive per-process OS inspection (`KERN_PROCARGS2`,
+    /// `PROC_PIDVNODEPATHINFO`, and 10-hop ancestor walks). Matches every executable that
+    /// `classify(executablePath:arguments:)` can recognize without breaking TTY or IDE agents.
+    public static func isPotentialAgentExecutable(_ executablePath: String) -> Bool {
+        let url = URL(fileURLWithPath: executablePath).standardizedFileURL
+        let components = url.pathComponents
+        guard let basename = components.last, !basename.isEmpty else { return false }
+
+        if components.count >= 5 && components.dropLast().suffix(4) == [".local", "share", "claude", "versions"] {
+            return true
+        }
+        if basename == "claude" || basename.hasPrefix("claude-darwin-") || basename.hasPrefix("claude-linux-") {
+            return true
+        }
+        if basename == "codex" || basename.hasPrefix("codex-aarch64-") || basename.hasPrefix("codex-x86_64-") || basename.hasPrefix("codex-darwin-") || basename.hasPrefix("codex-linux-") {
+            return true
+        }
+        if basename == "agy" || basename == "antigravity" {
+            return true
+        }
+        if runtimeExecutables.contains(basename) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns true only when a process has a valid controlling TTY and an executable path
+    /// that could match an interactive coding agent or runtime wrapper.
+    public static func shouldInspectProcessDetails(executablePath: String, terminal: String?) -> Bool {
+        guard let terminal, isValidTerminalPath(terminal) else { return false }
+        return isPotentialAgentExecutable(executablePath)
+    }
 
     private static func classify(executablePath: String, arguments: [String]) -> Classification {
         let url = URL(fileURLWithPath: executablePath).standardizedFileURL

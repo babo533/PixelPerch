@@ -162,6 +162,7 @@ public struct WorkflowInsightsAnalyzer: Sendable {
             var projectName: String
             var firstTimestamp: Date
             var lastTimestamp: Date
+            var endedAt: Date? = nil
             var hasOpenApproval: [String: Date] = [:]
             var editedSinceVerification: Bool = false
             var consecutiveTestFailures: Int = 0
@@ -223,6 +224,7 @@ public struct WorkflowInsightsAnalyzer: Sendable {
 
             switch event.kind {
             case .activity, .toolStarted:
+                tracker.endedAt = nil
                 var edited = event.editedFileCount ?? 0
                 if edited == 0, case let .editingFiles(count) = event.activityHint {
                     edited = max(1, count ?? 1)
@@ -230,12 +232,9 @@ public struct WorkflowInsightsAnalyzer: Sendable {
                 if edited > 0 {
                     tracker.editedSinceVerification = true
                 }
-                // If an unrelated activity advances after an unmatched approval was resolved implicitly:
-                if event.kind == .activity && !tracker.hasOpenApproval.isEmpty {
-                    // leave explicit approvals open until resolved or turn completes
-                }
 
             case .approvalRequested:
+                tracker.endedAt = nil
                 approvalRequestsCount += 1
                 providerMap[event.provider, default: ProviderAccum()].approvals += 1
                 projectMap[tracker.projectName, default: ProjectAccum()].approvals += 1
@@ -243,6 +242,7 @@ public struct WorkflowInsightsAnalyzer: Sendable {
                 tracker.hasOpenApproval[reqKey] = event.timestamp
 
             case .approvalResolved:
+                tracker.endedAt = nil
                 let reqKey = event.requestId ?? tracker.hasOpenApproval.keys.sorted().first
                 if let key = reqKey, let startedAt = tracker.hasOpenApproval.removeValue(forKey: key) {
                     let delta = max(0.0, min(event.timestamp.timeIntervalSince(startedAt), 3600.0 * 4))
@@ -251,6 +251,19 @@ public struct WorkflowInsightsAnalyzer: Sendable {
                 }
 
             case .toolFinished:
+                tracker.endedAt = nil
+                // Match Claude Code PostToolUse (`toolId`) or explicit `requestId` against pending approval waits.
+                if let toolId = event.toolId,
+                   let startedAt = tracker.hasOpenApproval.removeValue(forKey: toolId) {
+                    let delta = max(0.0, min(event.timestamp.timeIntervalSince(startedAt), 3600.0 * 4))
+                    waitDurations.append(delta)
+                    resolvedApprovalsCount += 1
+                } else if let reqId = event.requestId,
+                          let startedAt = tracker.hasOpenApproval.removeValue(forKey: reqId) {
+                    let delta = max(0.0, min(event.timestamp.timeIntervalSince(startedAt), 3600.0 * 4))
+                    waitDurations.append(delta)
+                    resolvedApprovalsCount += 1
+                }
                 if let edited = event.editedFileCount, edited > 0 {
                     tracker.editedSinceVerification = true
                 }
@@ -290,6 +303,7 @@ public struct WorkflowInsightsAnalyzer: Sendable {
                 }
 
             case .turnCompleted:
+                tracker.endedAt = nil
                 totalTurnsCompleted += 1
                 providerMap[event.provider, default: ProviderAccum()].turns += 1
                 projectMap[tracker.projectName, default: ProjectAccum()].turns += 1
@@ -305,23 +319,35 @@ public struct WorkflowInsightsAnalyzer: Sendable {
                 }
                 tracker.hasOpenApproval.removeAll()
 
-            case .sessionStart, .sessionResume, .subagentStarted, .subagentFinished, .contextCompacted, .sessionEnded, .connectionLost:
-                break
+            case .sessionStart, .sessionResume, .subagentStarted, .subagentFinished, .contextCompacted:
+                tracker.endedAt = nil
+
+            case .sessionEnded, .connectionLost:
+                tracker.endedAt = event.timestamp
             }
 
             launches[launchKey] = tracker
         }
 
-        // Sweep-line peak concurrent session count
+        // Sweep-line peak concurrent session count.
+        // Live sessions without a `.sessionEnded`/`.connectionLost` event stay active through the
+        // observed window (capped at 2h after their last event so old crashed launches don't skew history).
         struct Boundary {
             let time: Date
             let delta: Int
         }
+        let latestTimestamp = filtered.last?.timestamp ?? Date()
         var boundaries: [Boundary] = []
         boundaries.reserveCapacity(launches.count * 2)
         for tracker in launches.values {
             boundaries.append(Boundary(time: tracker.firstTimestamp, delta: 1))
-            let endTime = max(tracker.firstTimestamp.addingTimeInterval(0.001), tracker.lastTimestamp)
+            let endTime: Date
+            if let endedAt = tracker.endedAt {
+                endTime = max(tracker.firstTimestamp.addingTimeInterval(0.001), endedAt)
+            } else {
+                let liveHorizon = min(latestTimestamp, tracker.lastTimestamp.addingTimeInterval(3600.0 * 2))
+                endTime = max(tracker.firstTimestamp.addingTimeInterval(0.001), liveHorizon)
+            }
             boundaries.append(Boundary(time: endTime, delta: -1))
         }
         boundaries.sort { lhs, rhs in
@@ -364,6 +390,7 @@ public struct WorkflowInsightsAnalyzer: Sendable {
             return lhs.projectName < rhs.projectName
         }
 
+        let openApprovalsCount = launches.values.reduce(0) { $0 + $1.hasOpenApproval.count }
         var recommendations: [String] = []
         if let topApprovalProject = byProject.max(by: { $0.approvalRequests < $1.approvalRequests }),
            topApprovalProject.approvalRequests >= 3 {
@@ -376,10 +403,20 @@ public struct WorkflowInsightsAnalyzer: Sendable {
             recommendations.append("Caught \(detectedThrashLoops) test/build thrash loop\(detectedThrashLoops == 1 ? "" : "s") (notably in '\(hotspot)'). Use `perch next` to jump straight to looping agents early.")
         }
         if unverifiedTurnsCompleted > 0 {
-            recommendations.append("\(unverifiedTurnsCompleted) turn\(unverifiedTurnsCompleted == 1 ? "" : "s") ended with edits after the last verified test/build pass. Enable `perch hook --verify-before-stop` if you want an automatic verification reminder.")
+            recommendations.append("\(unverifiedTurnsCompleted) turn\(unverifiedTurnsCompleted == 1 ? "" : "s") ended with edits after the last verified test/build pass. Enable `perch connect --verify-before-stop` if you want an automatic verification reminder.")
         }
         if recommendations.isEmpty {
-            recommendations.append("Workflow looks healthy — zero thrash loops and all edited turns were verified.")
+            if totalTurnsCompleted == 0 {
+                if openApprovalsCount > 0 {
+                    recommendations.append("Sessions are active (\(openApprovalsCount) approval\(openApprovalsCount == 1 ? "" : "s") pending) — complete a turn to gather verification and turnaround insights.")
+                } else {
+                    recommendations.append("Sessions are active with zero thrash loops so far — complete a turn to gather full verification insights.")
+                }
+            } else if openApprovalsCount > 0 {
+                recommendations.append("Zero thrash loops and completed turns were verified (\(openApprovalsCount) approval\(openApprovalsCount == 1 ? "" : "s") still pending).")
+            } else {
+                recommendations.append("Workflow looks healthy — zero thrash loops and all edited turns were verified.")
+            }
         }
 
         return WorkflowInsightsReport(

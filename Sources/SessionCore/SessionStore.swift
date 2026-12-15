@@ -38,6 +38,8 @@ public actor SessionStore {
         var milestones: [SessionMilestone]
         var revision: UInt64
         var lastSeenRevision: UInt64
+        var customLabel: String?
+        var stateEnteredAt: Date
         var lastUpdatedAt: Date
     }
 
@@ -87,6 +89,7 @@ public actor SessionStore {
         if event.kind == .sessionEnded {
             closedLaunchIds.insert(event.launchId)
             if let existing = findSessionId(for: event), let removed = sessionsById.removeValue(forKey: existing) {
+                closedLaunchIds.insert(removed.launchId)
                 if let proc = removed.process {
                     closedProcesses.insert(proc)
                 }
@@ -108,6 +111,9 @@ public actor SessionStore {
             return false
         }
 
+        let previousEffectiveState = effectiveState(for: session)
+        let wasDiscoveredOnly = session.connectionState == .discoveredOnly
+
         // Refresh metadata when newly provided
         if let cwd = event.workingDirectory, !cwd.isEmpty {
             session.workingDirectory = cwd
@@ -116,8 +122,11 @@ public actor SessionStore {
                 session.gitBranch = event.gitBranch ?? git.branch ?? session.gitBranch
                 session.gitCheckoutRoot = event.gitCheckoutRoot ?? git.checkoutRoot
             } else if event.gitCheckoutRoot == nil {
-                // Moving out of a git repo clears stale checkout root
-                session.gitCheckoutRoot = cwd
+                // Moving out of a git repo clears stale checkout root and branch
+                session.gitCheckoutRoot = nil
+                if event.gitBranch == nil {
+                    session.gitBranch = nil
+                }
             }
         } else if let name = event.projectName, !name.isEmpty {
             session.projectName = name
@@ -151,7 +160,7 @@ public actor SessionStore {
             if session.activityState == .stale {
                 session.activityState = .idle
                 session.activityLabel = "Connected"
-            } else if session.activityLabel == "Discovered (waiting for hooks)" || session.activityLabel.isEmpty {
+            } else if wasDiscoveredOnly || session.activityLabel.isEmpty {
                 session.activityState = .idle
                 session.activityLabel = "Connected"
             }
@@ -357,16 +366,44 @@ public actor SessionStore {
             break
         }
 
+        let newEffectiveState = effectiveState(for: session)
+        if newEffectiveState != previousEffectiveState || (wasDiscoveredOnly && session.connectionState == .connected) {
+            session.stateEnteredAt = event.timestamp
+        }
+
         sessionsById[sessionKey] = session
         return true
     }
 
     /// Reconciles live OS-discovered processes against active sessions.
     /// - Discovers already-running CLIs that started before hooks were installed (shown with limited status).
-    /// - Merges matching candidates into existing hook-backed sessions without duplicating characters.
-    /// - Removes characters whose OS process exited even if their `SessionEnd` hook was lost.
-    public func reconcile(discovered: [SessionCandidate], at now: Date = Date()) {
+    /// - Merges matching candidates into existing hook-backed sessions (by exact process, terminal, or unique cwd)
+    ///   without duplicating characters.
+    /// - Removes characters whose OS process exited even if their `SessionEnd` hook never fired (e.g. `⌘W`, `Ctrl+C`,
+    ///   Codex/Antigravity without `SessionEnd`, or unlinked hook sessions whose process is gone).
+    /// - Returns retired hook-backed sessions so callers can record `.sessionEnded` tombstones and prevent zombie resurrection.
+    @discardableResult
+    public func reconcile(
+        discovered: [SessionCandidate],
+        at now: Date = Date(),
+        osProcessScanAuthoritative: Bool = false,
+        isAntigravityHostRunning: Bool = true,
+        unlinkedCLIGraceSeconds: TimeInterval = 6.0,
+        unbackedIDEIdleTimeoutSeconds: TimeInterval = 900.0
+    ) -> [SessionSnapshot] {
         let liveIdentities = Set(discovered.map(\.process))
+        var retiredHookSessions: [SessionSnapshot] = []
+
+        func retireSession(key: String) {
+            guard let removed = sessionsById.removeValue(forKey: key) else { return }
+            closedLaunchIds.insert(removed.launchId)
+            if let proc = removed.process {
+                closedProcesses.insert(proc)
+            }
+            if removed.connectionState != .discoveredOnly {
+                retiredHookSessions.append(makeSnapshot(removed, collisionWarning: nil))
+            }
+        }
 
         // 1. Remove any session bound to a confirmed OS process that is no longer running.
         let exitedKeys = sessionsById.compactMap { key, session -> String? in
@@ -374,12 +411,7 @@ public actor SessionStore {
             return liveIdentities.contains(proc) ? nil : key
         }
         for key in exitedKeys {
-            if let removed = sessionsById.removeValue(forKey: key) {
-                closedLaunchIds.insert(removed.launchId)
-                if let proc = removed.process {
-                    closedProcesses.insert(proc)
-                }
-            }
+            retireSession(key: key)
         }
 
         // 2. Merge or create entries for live discovered processes.
@@ -396,9 +428,12 @@ public actor SessionStore {
                 if let cwd = candidate.workingDirectory {
                     session.workingDirectory = cwd
                     session.projectName = candidate.projectName ?? session.projectName
+                    session.gitBranch = candidate.gitBranch
+                    session.gitCheckoutRoot = candidate.gitCheckoutRoot
+                } else {
+                    if let branch = candidate.gitBranch { session.gitBranch = branch }
+                    if let root = candidate.gitCheckoutRoot { session.gitCheckoutRoot = root }
                 }
-                if let branch = candidate.gitBranch { session.gitBranch = branch }
-                if let root = candidate.gitCheckoutRoot { session.gitCheckoutRoot = root }
                 sessionsById[existingKey] = session
                 continue
             }
@@ -421,7 +456,32 @@ public actor SessionStore {
                 continue
             }
 
-            // Third: create a discovered-only candidate character (preserves slot & merges later hooks)
+            // Third: bind an unlinked hook session sharing a unique (provider, normalizedWorkingDirectory)
+            // so hooks whose stdin wasn't a TTY (e.g. Claude Code / Codex hooks via /bin/sh) attach to their
+            // real OS process and disappear immediately when that terminal tab is closed.
+            if let candCwd = normalizePath(candidate.workingDirectory) {
+                let cwdMatches = sessionsById.filter {
+                    $0.value.process == nil &&
+                    $0.value.provider == candidate.agent &&
+                    normalizePath($0.value.workingDirectory) == candCwd
+                }
+                let liveSameCwdCount = discovered.filter {
+                    $0.agent == candidate.agent && normalizePath($0.workingDirectory) == candCwd
+                }.count
+                if cwdMatches.count == 1 && liveSameCwdCount == 1,
+                   let existingKey = cwdMatches.keys.first,
+                   var session = sessionsById[existingKey] {
+                    session.process = candidate.process
+                    session.terminal = candidate.terminal
+                    if let app = candidate.terminalApp { session.terminalApp = app }
+                    if let branch = candidate.gitBranch, session.gitBranch == nil { session.gitBranch = branch }
+                    if let root = candidate.gitCheckoutRoot, session.gitCheckoutRoot == nil { session.gitCheckoutRoot = root }
+                    sessionsById[existingKey] = session
+                    continue
+                }
+            }
+
+            // Fourth: create a discovered-only candidate character (preserves slot & merges later hooks)
             let slot = nextCharacterSlot
             nextCharacterSlot += 1
             let charId = characterRoster[slot % characterRoster.count]
@@ -443,7 +503,7 @@ public actor SessionStore {
                 process: candidate.process,
                 connectionState: .discoveredOnly,
                 activityState: .idle,
-                activityLabel: "Discovered (waiting for hooks)",
+                activityLabel: "Live — restart session once for hook updates",
                 activeTools: [],
                 editedToolIds: [],
                 activeSubagents: [],
@@ -457,10 +517,105 @@ public actor SessionStore {
                 milestones: [],
                 revision: 1,
                 lastSeenRevision: 1,
+                customLabel: nil,
+                stateEnteredAt: now,
                 lastUpdatedAt: now
             )
             sessionsById[launchKey] = session
         }
+
+        // 3. When backed by an authoritative OS process scan, retire orphaned unlinked sessions
+        // whose terminal/CLI process no longer exists (or whose IDE host exited / went silent).
+        if osProcessScanAuthoritative {
+            let liveTerminalKeys = Set(discovered.map { "\($0.agent.rawValue)|\($0.terminal)" })
+            let liveAgentCounts = Dictionary(grouping: discovered, by: \.agent).mapValues(\.count)
+
+            let orphanedKeys = sessionsById.compactMap { key, session -> String? in
+                guard session.process == nil else { return nil }
+                let silence = max(0, now.timeIntervalSince(session.lastUpdatedAt))
+
+                // If bound to a TTY that no longer hosts a live process of this provider -> closed!
+                if let tty = session.terminal, !tty.isEmpty {
+                    let ttyKey = "\(session.provider.rawValue)|\(tty)"
+                    if !liveTerminalKeys.contains(ttyKey) && silence >= unlinkedCLIGraceSeconds {
+                        return key
+                    }
+                }
+
+                switch session.provider {
+                case .claudeCode, .codex:
+                    // Every live Claude Code or Codex CLI session has a real OS process.
+                    // If it still has no live process after the brief startup grace window, it exited.
+                    let hasLiveProviderProcess = (liveAgentCounts[session.provider] ?? 0) > 0
+                    if !hasLiveProviderProcess && silence >= unlinkedCLIGraceSeconds {
+                        return key
+                    }
+                    // Even if another session of the same provider is open in a different directory,
+                    // an unlinked hook session whose cwd has no matching live candidate is closed.
+                    if let sessionCwd = normalizePath(session.workingDirectory) {
+                        let cwdStillLive = discovered.contains {
+                            $0.agent == session.provider && normalizePath($0.workingDirectory) == sessionCwd
+                        }
+                        if !cwdStillLive && silence >= unlinkedCLIGraceSeconds {
+                            return key
+                        }
+                    } else if silence >= unlinkedCLIGraceSeconds {
+                        return key
+                    }
+                    return nil
+
+                case .antigravity:
+                    // Antigravity IDE chats run inside the IDE host without a standalone TTY CLI.
+                    // Retire promptly if the Antigravity IDE app itself is no longer running,
+                    // or after sustained inactivity once quiet/finished.
+                    if !isAntigravityHostRunning && silence >= unlinkedCLIGraceSeconds {
+                        return key
+                    }
+                    let state = effectiveState(for: session)
+                    let isQuiet = (state == .idle || state == .readyForReview || state == .stale)
+                    if isQuiet && silence >= unbackedIDEIdleTimeoutSeconds {
+                        return key
+                    }
+                    return nil
+                }
+            }
+
+            for key in orphanedKeys {
+                retireSession(key: key)
+            }
+        }
+
+        return retiredHookSessions
+    }
+
+    /// Manually dismisses a session (e.g. an IDE tab closed silently without emitting `SessionEnd`),
+    /// returning a `.sessionEnded` tombstone event so the dismissal persists across restarts.
+    @discardableResult
+    public func dismiss(sessionId: String, at now: Date = Date()) -> SessionEvent? {
+        guard let key = sessionsById[sessionId] != nil
+            ? sessionId
+            : sessionsById.first(where: { $0.value.launchId == sessionId || $0.value.sessionId == sessionId })?.key,
+              let removed = sessionsById.removeValue(forKey: key)
+        else {
+            return nil
+        }
+        closedLaunchIds.insert(removed.launchId)
+        if let proc = removed.process {
+            closedProcesses.insert(proc)
+        }
+        return SessionEvent(
+            eventId: "dismiss-\(UUID().uuidString)",
+            provider: removed.provider,
+            sessionId: removed.sessionId,
+            launchId: removed.launchId,
+            kind: .sessionEnded,
+            timestamp: now,
+            process: removed.process,
+            terminal: removed.terminal,
+            terminalApp: removed.terminalApp,
+            workingDirectory: removed.workingDirectory,
+            projectName: removed.projectName
+        )
     }
 
     /// Marks active sessions (optionally filtered by provider) as stale after a disconnect.
@@ -470,6 +625,7 @@ public actor SessionStore {
             session.connectionState = .stale
             session.activityState = .stale
             session.activityLabel = "Stale — disconnected"
+            session.stateEnteredAt = now
             session.lastUpdatedAt = max(session.lastUpdatedAt, now)
             bumpRevision(&session, milestone: "Disconnected", at: now)
             sessionsById[key] = session
@@ -482,6 +638,22 @@ public actor SessionStore {
         guard var session = sessionsById[sessionId] else { return }
         session.lastSeenRevision = max(session.lastSeenRevision, min(displayedRevision, session.revision))
         sessionsById[sessionId] = session
+    }
+
+    /// Sets or clears a user-pinned local task label for a live session.
+    public func setCustomLabel(sessionId: String, label: String?) {
+        let cleaned = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = (cleaned?.isEmpty == false) ? String(cleaned!.prefix(60)) : nil
+        if var session = sessionsById[sessionId] {
+            session.customLabel = finalLabel
+            sessionsById[sessionId] = session
+            return
+        }
+        if let key = sessionsById.first(where: { $0.value.launchId == sessionId || $0.value.sessionId == sessionId })?.key,
+           var session = sessionsById[key] {
+            session.customLabel = finalLabel
+            sessionsById[key] = session
+        }
     }
 
     /// Produces an immutable snapshot for the shelf UI, CLI, or status readers,
@@ -564,8 +736,11 @@ public actor SessionStore {
                 let others = sortedMembers.filter { $0.id != member.id }
                 let otherIds = others.map(\.id)
                 let otherChars = others.map { characterDisplayName($0.characterId) }
-                let sanitizedBranch = (branch ?? "agent").replacingOccurrences(of: "/", with: "-")
-                let recommendation = "git worktree add ../\(projectName)-\(sanitizedBranch)-wt -b \(sanitizedBranch)-wt"
+                let recommendation = HandoffBuilder.worktreeCommand(
+                    projectName: projectName,
+                    branch: branch,
+                    suffix: "wt"
+                )
                 result[member.id] = CollisionWarning(
                     conflictingSessionIds: otherIds,
                     conflictingCharacters: otherChars,
@@ -609,6 +784,12 @@ public actor SessionStore {
            let match = sessionsById.first(where: { $0.value.process == proc })?.key {
             return match
         }
+        if !event.sessionId.isEmpty,
+           let match = sessionsById.first(where: {
+               $0.value.provider == event.provider && $0.value.sessionId == event.sessionId
+           })?.key {
+            return match
+        }
         // Merge hook event into a discovered-only process sharing (provider, terminal)
         if let terminal = event.terminal,
            let match = sessionsById.first(where: {
@@ -618,7 +799,28 @@ public actor SessionStore {
            })?.key {
             return match
         }
+        // Merge hook event (or SessionEnd) into a unique discovered-only session sharing (provider, normalizedWorkingDirectory)
+        if let eventCwd = normalizePath(event.workingDirectory) {
+            let candidates = sessionsById.filter {
+                $0.value.provider == event.provider &&
+                normalizePath($0.value.workingDirectory) == eventCwd &&
+                ($0.value.connectionState == .discoveredOnly || event.kind == .sessionEnded)
+            }
+            if candidates.count == 1, let match = candidates.keys.first {
+                return match
+            }
+        }
         return nil
+    }
+
+    private func normalizePath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        return standardized.hasSuffix("/") && standardized.count > 1
+            ? String(standardized.dropLast())
+            : standardized
     }
 
     private func findOrCreateSession(for event: SessionEvent) -> String {
@@ -671,21 +873,26 @@ public actor SessionStore {
             milestones: [],
             revision: 0,
             lastSeenRevision: 0,
+            customLabel: nil,
+            stateEnteredAt: event.timestamp,
             lastUpdatedAt: event.timestamp
         )
         sessionsById[key] = session
         return key
     }
 
-    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
-        let effectiveState: SessionState
+    private func effectiveState(for session: MutableSession) -> SessionState {
         if session.connectionState == .stale {
-            effectiveState = .stale
-        } else if !session.pendingRequests.isEmpty {
-            effectiveState = .awaitingApproval
-        } else {
-            effectiveState = session.activityState
+            return .stale
         }
+        if !session.pendingRequests.isEmpty {
+            return .awaitingApproval
+        }
+        return session.activityState
+    }
+
+    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
+        let effectiveState = effectiveState(for: session)
 
         let loopAlert: LoopAlert?
         if session.consecutiveTestFailures >= Self.loopAlertThreshold {
@@ -766,6 +973,8 @@ public actor SessionStore {
             loopAlert: loopAlert,
             hasUnverifiedEdits: session.editedSinceLastVerification,
             collisionWarning: collisionWarning,
+            customLabel: session.customLabel,
+            stateEnteredAt: session.stateEnteredAt,
             lastUpdatedAt: session.lastUpdatedAt
         )
     }
