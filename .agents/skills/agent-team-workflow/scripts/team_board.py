@@ -177,7 +177,20 @@ def state_dir_for(workspace_root: Path) -> Path:
     return workspace_root / ".agent-team"
 
 
-def default_board(project_name: str, max_cycles: int = 3) -> dict[str, Any]:
+DEFAULT_MAX_CYCLES = 3
+
+
+def validate_max_cycles(value: Any) -> int:
+    """Validate that max_cycles is a non-boolean integer >= 1."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise BoardError(
+            f"Invalid --max-cycles value {value!r}: must be an integer >= 1."
+        )
+    return value
+
+
+def default_board(project_name: str, max_cycles: int = DEFAULT_MAX_CYCLES) -> dict[str, Any]:
+    max_cycles = validate_max_cycles(max_cycles)
     now = utc_now()
     return {
         "schema_version": SCHEMA_VERSION,
@@ -309,13 +322,19 @@ def load_and_validate_board(board_path: Path) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def locked_board(workspace_root: Path, create_if_missing: bool = False, project_name: str | None = None, max_cycles: int = 3):
+def locked_board(
+    workspace_root: Path,
+    create_if_missing: bool = False,
+    project_name: str | None = None,
+    max_cycles: int = DEFAULT_MAX_CYCLES,
+):
     """Acquire an exclusive file lock over .agent-team/.lock and yield mutable board dict."""
     sdir = state_dir_for(workspace_root)
     board_path = sdir / "board.json"
     lock_path = sdir / ".lock"
 
     if create_if_missing:
+        validate_max_cycles(max_cycles)
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "specs").mkdir(parents=True, exist_ok=True)
     elif not sdir.exists():
@@ -427,8 +446,12 @@ def latest_qa_for(board: dict[str, Any], ticket_id: str, revision: int | None = 
     return matches[-1] if matches else None
 
 
-def unresolved_blockers(board: dict[str, Any], ticket: dict[str, Any]) -> list[str]:
-    by_id = {t["id"]: t for t in board["tickets"]}
+def unresolved_blockers(
+    board: dict[str, Any],
+    ticket: dict[str, Any],
+    tickets_by_id: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    by_id = tickets_by_id if tickets_by_id is not None else {t["id"]: t for t in board["tickets"]}
     blocking = []
     for dep_id in ticket.get("blocked_by", []):
         dep = by_id.get(dep_id)
@@ -456,16 +479,64 @@ def would_create_dependency_cycle(board: dict[str, Any], ticket_id: str, new_blo
     return False
 
 
+def sanitize_md_cell(value: Any) -> str:
+    """Sanitize arbitrary text for safe single-line interpolation in GFM Markdown cells and headers."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = re.sub(r"[\r\n\u2028\u2029]+", " ", text)
+    text = re.sub(r"(\\*)\|", lambda m: (m.group(1) * 2) + r"\|", text)
+    return text
+
+
+def format_md_code(value: Any) -> str:
+    """Wrap sanitized text in a CommonMark-safe inline code span for GFM table cells."""
+    safe = sanitize_md_cell(value)
+    if not safe:
+        return ""
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", safe)), default=0)
+    fence = "`" * (max_ticks + 1)
+    needs_pad = (
+        safe.startswith("`")
+        or safe.endswith("`")
+        or (bool(safe.strip()) and (safe.startswith(" ") or safe.endswith(" ")))
+    )
+    if needs_pad:
+        return f"{fence} {safe} {fence}"
+    return f"{fence}{safe}{fence}"
+
+
+def _index_latest_records(
+    records: list[Any],
+) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Pre-index latest review/QA records by (ticket_id, code_revision) and by ticket_id in O(N)."""
+    by_rev: dict[tuple[str, int], dict[str, Any]] = {}
+    any_rev: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        tid = rec.get("ticket_id")
+        if not isinstance(tid, str):
+            continue
+        any_rev[tid] = rec
+        rec_rev = rec.get("code_revision")
+        if isinstance(rec_rev, int) and not isinstance(rec_rev, bool):
+            by_rev[(tid, rec_rev)] = rec
+    return by_rev, any_rev
+
+
 def render_dashboard(board: dict[str, Any]) -> str:
     lines: list[str] = []
-    project = board.get("project", "Workspace")
+    project = sanitize_md_cell(board.get("project", "Workspace"))
+    schema_version = sanitize_md_cell(board["schema_version"])
     updated_at = board.get("updated_at", "")
-    max_cycles = board["config"].get("max_cycles", 3)
+    updated_at_md = format_md_code(updated_at) if updated_at else "—"
+    max_cycles = board["config"].get("max_cycles", DEFAULT_MAX_CYCLES)
     lines.append(f"# Agent Team Board — {project}")
     lines.append("")
     lines.append(
-        f"> Schema v{board['schema_version']} · Updated `{updated_at}` · "
-        f"Max review/QA cycles before escalation: `{max_cycles}`"
+        f"> Schema v{schema_version} · Updated {updated_at_md} · "
+        f"Max review/QA cycles before escalation: {format_md_code(max_cycles)}"
     )
     lines.append("")
 
@@ -492,8 +563,9 @@ def render_dashboard(board: dict[str, Any]) -> str:
         lines.append("")
         for t in escalated:
             lines.append(
-                f"- **{t['id']}** ({t['priority']}, `{t['status']}`): {t['title']} — "
-                f"review cycles: {t['review_cycles']}, QA cycles: {t['qa_cycles']}"
+                f"- **{sanitize_md_cell(t['id'])}** ({sanitize_md_cell(t['priority'])}, {format_md_code(t['status'])}): "
+                f"{sanitize_md_cell(t['title'])} — "
+                f"review cycles: {sanitize_md_cell(t['review_cycles'])}, QA cycles: {sanitize_md_cell(t['qa_cycles'])}"
             )
         lines.append("")
 
@@ -502,6 +574,9 @@ def render_dashboard(board: dict[str, Any]) -> str:
     if not tickets:
         lines.append("_No tickets yet._")
     else:
+        latest_reviews_by_rev, latest_reviews_any = _index_latest_records(board["reviews"])
+        latest_qa_by_rev, latest_qa_any = _index_latest_records(board["qa_runs"])
+
         lines.append("| ID | Priority | Type | Status | Rev | Review | QA | Owner | Title |")
         lines.append("| :--- | :--- | :--- | :--- | :---: | :--- | :--- | :--- | :--- |")
         sorted_tickets = sorted(
@@ -514,15 +589,29 @@ def render_dashboard(board: dict[str, Any]) -> str:
         )
         for t in sorted_tickets:
             rev = t["code_revision"]
-            lr = latest_review_for(board, t["id"], rev if rev > 0 else None)
-            lq = latest_qa_for(board, t["id"], rev if rev > 0 else None)
-            rev_label = lr["verdict"].upper() if lr and lr["code_revision"] == rev else ("—" if t["requires_code"] else "N/A")
-            qa_label = lq["verdict"].upper() if lq and lq["code_revision"] == rev else ("—" if t["requires_code"] else "N/A")
+            valid_int_rev = isinstance(rev, int) and not isinstance(rev, bool)
+            if valid_int_rev and rev > 0:
+                lr = latest_reviews_by_rev.get((t["id"], rev))
+                lq = latest_qa_by_rev.get((t["id"], rev))
+            else:
+                lr = latest_reviews_any.get(t["id"])
+                lq = latest_qa_any.get(t["id"])
+            rev_label = (
+                lr["verdict"].upper()
+                if lr and valid_int_rev and _matches_revision(lr.get("code_revision"), rev)
+                else ("—" if t["requires_code"] else "N/A")
+            )
+            qa_label = (
+                lq["verdict"].upper()
+                if lq and valid_int_rev and _matches_revision(lq.get("code_revision"), rev)
+                else ("—" if t["requires_code"] else "N/A")
+            )
             owner = t.get("owner") or "unassigned"
             flag = " [ESCALATED]" if t.get("escalation_required") and t["status"] in ACTIVE_STATUSES else ""
             lines.append(
-                f"| `{t['id']}` | {t['priority']} | {t['type']} | `{t['status']}` | "
-                f"r{rev} | {rev_label} | {qa_label} | `{owner}` | {t['title']}{flag} |"
+                f"| {format_md_code(t['id'])} | {sanitize_md_cell(t['priority'])} | {sanitize_md_cell(t['type'])} | "
+                f"{format_md_code(t['status'])} | r{sanitize_md_cell(rev)} | {sanitize_md_cell(rev_label)} | "
+                f"{sanitize_md_cell(qa_label)} | {format_md_code(owner)} | {sanitize_md_cell(t['title'])}{flag} |"
             )
     lines.append("")
 
@@ -534,10 +623,10 @@ def render_dashboard(board: dict[str, Any]) -> str:
         lines.append("| ID | From | Kind | Priority | Status | Linked Ticket | Title |")
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         for r in board["requests"]:
-            linked = f"`{r['linked_ticket_id']}`" if r.get("linked_ticket_id") else "—"
+            linked = format_md_code(r["linked_ticket_id"]) if r.get("linked_ticket_id") else "—"
             lines.append(
-                f"| `{r['id']}` | `{r['from_role']}` | {r['kind']} | {r['priority']} | "
-                f"`{r['status']}` | {linked} | {r['title']} |"
+                f"| {format_md_code(r['id'])} | {format_md_code(r['from_role'])} | {sanitize_md_cell(r['kind'])} | "
+                f"{sanitize_md_cell(r['priority'])} | {format_md_code(r['status'])} | {linked} | {sanitize_md_cell(r['title'])} |"
             )
     lines.append("")
 
@@ -549,9 +638,11 @@ def render_dashboard(board: dict[str, Any]) -> str:
         lines.append("| ID | Status | Tickets | File | Title |")
         lines.append("| :--- | :--- | :--- | :--- | :--- |")
         for a in board["adrs"]:
-            t_links = ", ".join(f"`{tid}`" for tid in a.get("ticket_ids", [])) or "—"
-            fpath = f"`{a['file']}`" if a.get("file") else "—"
-            lines.append(f"| `{a['id']}` | `{a['status']}` | {t_links} | {fpath} | {a['title']} |")
+            t_links = ", ".join(format_md_code(tid) for tid in a.get("ticket_ids", []) if tid) or "—"
+            fpath = format_md_code(a["file"]) if a.get("file") else "—"
+            lines.append(
+                f"| {format_md_code(a['id'])} | {format_md_code(a['status'])} | {t_links} | {fpath} | {sanitize_md_cell(a['title'])} |"
+            )
     lines.append("")
 
     lines.append("## Recent Inter-Agent Handoffs (Last 15)")
@@ -563,10 +654,11 @@ def render_dashboard(board: dict[str, Any]) -> str:
         lines.append("| ID | Time | From → To | Intent | Ticket | Summary |")
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
         for m in reversed(recent_msgs):
-            t_col = f"`{m['ticket_id']}`" if m.get("ticket_id") else "—"
+            t_col = format_md_code(m["ticket_id"]) if m.get("ticket_id") else "—"
             lines.append(
-                f"| `{m['id']}` | `{m['timestamp']}` | `{m['from_role']}` → `{m['to_role']}` | "
-                f"{m['intent']} | {t_col} | {m['summary']} |"
+                f"| {format_md_code(m['id'])} | {format_md_code(m['timestamp'])} | "
+                f"{format_md_code(m['from_role'])} → {format_md_code(m['to_role'])} | "
+                f"{sanitize_md_cell(m['intent'])} | {t_col} | {sanitize_md_cell(m['summary'])} |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -597,11 +689,20 @@ def emit(data: Any, as_json: bool) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_init(args: argparse.Namespace, root: Path) -> None:
+    if args.max_cycles is not None:
+        validate_max_cycles(args.max_cycles)
+
     sdir = state_dir_for(root)
     board_path = sdir / "board.json"
-    existed = board_path.exists()
-    with locked_board(root, create_if_missing=True, project_name=args.project, max_cycles=args.max_cycles) as (board, dirty):
-        if existed and isinstance(dirty, list):
+    initial_max_cycles = args.max_cycles if args.max_cycles is not None else DEFAULT_MAX_CYCLES
+    with locked_board(
+        root,
+        create_if_missing=True,
+        project_name=args.project,
+        max_cycles=initial_max_cycles,
+    ) as (board, dirty):
+        existed = isinstance(dirty, list)
+        if existed:
             if args.project:
                 board["project"] = args.project
                 dirty[0] = True
@@ -614,7 +715,7 @@ def cmd_init(args: argparse.Namespace, root: Path) -> None:
             "board_file": str(board_path),
             "dashboard_file": str(sdir / "BOARD.md"),
             "project": board["project"],
-            "max_cycles": board["config"]["max_cycles"],
+            "max_cycles": board["config"].get("max_cycles", DEFAULT_MAX_CYCLES),
         }
     if args.json:
         emit(result, True)
@@ -774,8 +875,9 @@ def cmd_ticket_list(args: argparse.Namespace, root: Path) -> None:
     if not tickets:
         print("No matching tickets.")
         return
+    tickets_by_id = {t["id"]: t for t in board["tickets"]}
     for t in tickets:
-        blockers = unresolved_blockers(board, t)
+        blockers = unresolved_blockers(board, t, tickets_by_id=tickets_by_id)
         b_str = f" [blocked by {', '.join(blockers)}]" if blockers else ""
         esc = " [ESCALATED]" if t.get("escalation_required") else ""
         print(f"{t['id']} | {t['priority']} | {t['type']:12s} | {t['status']:17s} | r{t['code_revision']} | {t['title']}{b_str}{esc}")
@@ -1015,11 +1117,12 @@ def cmd_ticket_next(args: argparse.Namespace, root: Path) -> None:
         "coordinator": ACTIVE_STATUSES,
     }
     wanted = role_status_map.get(args.role or "coordinator", ACTIVE_STATUSES)
+    tickets_by_id = {t["id"]: t for t in board["tickets"]}
     candidates = []
     for t in board["tickets"]:
         if t["status"] not in wanted:
             continue
-        if t["status"] in ("ready", "changes_requested") and unresolved_blockers(board, t):
+        if t["status"] in ("ready", "changes_requested") and unresolved_blockers(board, t, tickets_by_id=tickets_by_id):
             continue
         candidates.append(t)
     candidates.sort(key=lambda t: (0 if t["status"] == "changes_requested" else 1, PRIORITY_RANK.get(t["priority"], 99), t["id"]))
@@ -1649,7 +1752,12 @@ def build_parser() -> argparse.ArgumentParser:
     # init
     p_init = sub.add_parser("init", help="Initialize .agent-team/ workflow state.")
     p_init.add_argument("--project", help="Display name of the project.")
-    p_init.add_argument("--max-cycles", type=int, default=3, help="Review/QA rejection limit before escalation (default: 3).")
+    p_init.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Review/QA rejection limit before escalation (>= 1; default: 3 on new board, preserved on re-init).",
+    )
     p_init.add_argument("--json", action="store_true")
 
     # status

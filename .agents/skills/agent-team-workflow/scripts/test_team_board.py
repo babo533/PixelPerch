@@ -796,7 +796,386 @@ class TeamBoardTest(unittest.TestCase):
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
+    # ------------------------------------------------------------------
+    # TKT-002: Markdown Sanitization & O(N) Render/Query Scans
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _load_module():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("team_board_under_test", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _split_gfm_row(line: str) -> list[str]:
+        """Split a GFM Markdown table row on unescaped pipes (honoring backslash runs)."""
+        assert line.startswith("|") and line.endswith("|"), f"Not a table row: {line!r}"
+        inner = line[1:-1]
+        cells: list[str] = []
+        buf: list[str] = []
+        backslashes = 0
+        for ch in inner:
+            if ch == "\\":
+                backslashes += 1
+                buf.append(ch)
+            elif ch == "|":
+                if backslashes % 2 == 0:
+                    cells.append("".join(buf).strip())
+                    buf = []
+                else:
+                    buf.append(ch)
+                backslashes = 0
+            else:
+                backslashes = 0
+                buf.append(ch)
+        cells.append("".join(buf).strip())
+        return cells
+
+    def test_markdown_sanitization_helpers_pipes_newlines_and_backticks(self) -> None:
+        mod = self._load_module()
+
+        self.assertEqual(mod.sanitize_md_cell(None), "")
+        self.assertEqual(mod.sanitize_md_cell("plain text"), "plain text")
+        self.assertEqual(mod.sanitize_md_cell("A | B | C"), r"A \| B \| C")
+        self.assertEqual(mod.sanitize_md_cell("a|b"), r"a\|b")
+        # Preceding backslash before pipe must keep an odd number of backslashes before '|'
+        self.assertEqual(mod.sanitize_md_cell(r"a\|b"), r"a\\\|b")
+        self.assertEqual(mod.sanitize_md_cell(r"a\\|b"), r"a\\\\\|b")
+        # Backslash without pipe is left intact
+        self.assertEqual(mod.sanitize_md_cell(r"C:\path\file.txt"), r"C:\path\file.txt")
+        # Line breaks collapsed to single spaces
+        self.assertEqual(mod.sanitize_md_cell("line1\nline2"), "line1 line2")
+        self.assertEqual(mod.sanitize_md_cell("line1\r\nline2"), "line1 line2")
+        self.assertEqual(mod.sanitize_md_cell("line1\rline2"), "line1 line2")
+        self.assertEqual(mod.sanitize_md_cell("line1\r\n\nline2\rline3"), "line1 line2 line3")
+
+        # Inline code span formatting
+        self.assertEqual(mod.format_md_code(""), "")
+        self.assertEqual(mod.format_md_code("TKT-001"), "`TKT-001`")
+        self.assertEqual(mod.format_md_code("a`b"), "``a`b``")
+        self.assertEqual(mod.format_md_code("a``b"), "```a``b```")
+        self.assertEqual(mod.format_md_code("`edge`"), "`` `edge` ``")
+        self.assertEqual(mod.format_md_code(" padded "), "`  padded  `")
+        self.assertEqual(mod.format_md_code(" "), "` `")
+        self.assertEqual(mod.format_md_code("dir/a|b`c\r\nd"), r"``dir/a\|b`c d``")
+
+    def test_render_dashboard_sanitizes_all_interpolated_fields(self) -> None:
+        self.run_cli("init", "--project", "Proj | Name\r\nLine2", "--max-cycles", "1")
+
+        # Create ticket with pipes, newlines, and backticks, then escalate it so it renders in Escalations + Tickets
+        tkt = self.run_json(
+            "ticket", "create",
+            "--actor", "pm",
+            "--title", "Fix `parser` | edge\r\ncase\npart3\rpart4",
+            "--type", "bug",
+            "--arch-required", "false",
+            "--ac", "Valid GFM table",
+        )
+        self.run_cli("ticket", "transition", "--actor", "developer", tkt["id"], "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", tkt["id"], "--to", "in_review")
+        self.run_cli(
+            "review", "submit",
+            "--actor", "code-reviewer",
+            tkt["id"],
+            "--verdict", "request_changes",
+            "--summary", "Triggers escalation at max_cycles=1",
+        )
+
+        # Request with pipes, newlines, and backticks
+        self.run_cli(
+            "request", "create",
+            "--from", "qa",
+            "--kind", "bug",
+            "--title", "Req | with `ticks`\r\nand\nnewlines",
+        )
+
+        # ADR with pipes, newlines, and backticks in both title and file path
+        self.run_cli(
+            "adr", "create",
+            "--actor", "architect",
+            "--title", "ADR | Title\nWith `Code`",
+            "--file", "specs/ADR|001`weird`\nname.md",
+            "--ticket", tkt["id"],
+        )
+
+        # Handoff message with pipes, newlines, and backticks
+        self.run_cli(
+            "message", "log",
+            "--from", "developer",
+            "--to", "coordinator",
+            "--intent", "handoff",
+            "--ticket", tkt["id"],
+            "--summary", "Done | part1\r\npart2\rpart3 `ok`",
+        )
+
+        dashboard = self._dashboard_path().read_text(encoding="utf-8")
+        lines = dashboard.splitlines()
+
+        # Project header stays single-line with escaped pipe & collapsed newline
+        self.assertEqual(lines[0], r"# Agent Team Board — Proj \| Name Line2")
+
+        # Escalation bullet stays single-line with escaped pipe & collapsed newlines
+        esc_lines = [ln for ln in lines if ln.startswith("- **TKT-001**")]
+        self.assertEqual(len(esc_lines), 1)
+        self.assertIn(r"Fix `parser` \| edge case part3 part4", esc_lines[0])
+
+        # Verify every table section has strictly consistent column counts on all rows
+        expected_cols_by_section = {
+            "## Tickets": 9,
+            "## PM Request Inbox": 7,
+            "## Architecture Decisions & API Specs (ADRs)": 5,
+            "## Recent Inter-Agent Handoffs (Last 15)": 6,
+        }
+        seen_data_rows = {sec: 0 for sec in expected_cols_by_section}
+        current_section: str | None = None
+        for ln in lines:
+            if ln.startswith("## "):
+                current_section = ln
+                continue
+            if current_section in expected_cols_by_section and ln.startswith("|"):
+                cells = self._split_gfm_row(ln)
+                self.assertEqual(
+                    len(cells),
+                    expected_cols_by_section[current_section],
+                    f"Broken GFM table row in {current_section}: {ln!r} -> {cells}",
+                )
+                if not ln.startswith("| ID ") and not ln.startswith("| :---"):
+                    seen_data_rows[current_section] += 1
+
+        for sec, count in seen_data_rows.items():
+            self.assertEqual(count, 1, f"Expected 1 data row in {sec}, got {count}")
+
+        # Verify ADR file path with backticks & pipe & newline is safely double-backtick wrapped
+        self.assertIn(r"``specs/ADR\|001`weird` name.md``", dashboard)
+        # Verify handoff message summary is sanitized
+        self.assertIn(r"Done \| part1 part2 part3 `ok`", dashboard)
+
+    def test_render_dashboard_preindexed_reviews_qa_equivalence_and_scale(self) -> None:
+        import time
+
+        mod = self._load_module()
+        board = mod.default_board("RenderEquivTest")
+        board["tickets"] = [
+            {
+                "id": "TKT-001", "title": "Code rev0", "type": "feature", "priority": "P1",
+                "status": "ready", "requires_code": True, "code_revision": 0,
+                "owner": None, "review_cycles": 0, "qa_cycles": 0, "escalation_required": False,
+            },
+            {
+                "id": "TKT-002", "title": "Non-code rev0", "type": "architecture", "priority": "P1",
+                "status": "ready", "requires_code": False, "code_revision": 0,
+                "owner": "architect", "review_cycles": 0, "qa_cycles": 0, "escalation_required": False,
+            },
+            {
+                "id": "TKT-003", "title": "Approved and passed r1", "type": "bug", "priority": "P0",
+                "status": "qa_passed", "requires_code": True, "code_revision": 1,
+                "owner": "pm", "review_cycles": 1, "qa_cycles": 0, "escalation_required": False,
+            },
+            {
+                "id": "TKT-004", "title": "Stale r1 on r2", "type": "bug", "priority": "P2",
+                "status": "in_review", "requires_code": True, "code_revision": 2,
+                "owner": "code-reviewer", "review_cycles": 1, "qa_cycles": 1, "escalation_required": False,
+            },
+            {
+                "id": "TKT-005", "title": "Bool rev ignored", "type": "chore", "priority": "P3",
+                "status": "in_review", "requires_code": True, "code_revision": 1,
+                "owner": "code-reviewer", "review_cycles": 0, "qa_cycles": 0, "escalation_required": False,
+            },
+        ]
+        board["reviews"] = [
+            "malformed-non-dict",
+            {"id": "REV-001", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "request_changes"},
+            {"id": "REV-002", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-003", "ticket_id": "TKT-004", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-004", "ticket_id": "TKT-005", "code_revision": True, "verdict": "approve"},
+        ]
+        board["qa_runs"] = [
+            None,
+            {"id": "QA-001", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "fail"},
+            {"id": "QA-002", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-003", "ticket_id": "TKT-004", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-004", "ticket_id": "TKT-005", "code_revision": True, "verdict": "pass"},
+        ]
+
+        rendered = mod.render_dashboard(board)
+        row_by_id: dict[str, list[str]] = {}
+        for ln in rendered.splitlines():
+            if ln.startswith("| `TKT-"):
+                cells = self._split_gfm_row(ln)
+                row_by_id[cells[0].strip("`")] = cells
+
+        # Columns: 0=ID, 1=Priority, 2=Type, 3=Status, 4=Rev, 5=Review, 6=QA, 7=Owner, 8=Title
+        self.assertEqual((row_by_id["TKT-001"][5], row_by_id["TKT-001"][6]), ("—", "—"))
+        self.assertEqual((row_by_id["TKT-002"][5], row_by_id["TKT-002"][6]), ("N/A", "N/A"))
+        self.assertEqual((row_by_id["TKT-003"][5], row_by_id["TKT-003"][6]), ("APPROVE", "PASS"))
+        self.assertEqual((row_by_id["TKT-004"][5], row_by_id["TKT-004"][6]), ("—", "—"))
+        self.assertEqual((row_by_id["TKT-005"][5], row_by_id["TKT-005"][6]), ("—", "—"))
+
+        # Large-board O(T + R + Q) sanity check (500 tickets, 1000 reviews, 1000 QA runs)
+        large = mod.default_board("ScaleTest")
+        n_tickets = 500
+        for i in range(1, n_tickets + 1):
+            tid = f"TKT-{i:04d}"
+            large["tickets"].append({
+                "id": tid, "title": f"Ticket {i}", "type": "chore", "priority": "P2",
+                "status": "done", "requires_code": True, "code_revision": 2,
+                "owner": "pm", "review_cycles": 1, "qa_cycles": 0, "escalation_required": False,
+                "blocked_by": [f"TKT-{i - 1:04d}"] if i > 1 else [],
+            })
+            large["reviews"].append({"id": f"REV-{i:04d}A", "ticket_id": tid, "code_revision": 1, "verdict": "request_changes"})
+            large["reviews"].append({"id": f"REV-{i:04d}B", "ticket_id": tid, "code_revision": 2, "verdict": "approve"})
+            large["qa_runs"].append({"id": f"QA-{i:04d}A", "ticket_id": tid, "code_revision": 1, "verdict": "fail"})
+            large["qa_runs"].append({"id": f"QA-{i:04d}B", "ticket_id": tid, "code_revision": 2, "verdict": "pass"})
+
+        t0 = time.monotonic()
+        md = mod.render_dashboard(large)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0, f"render_dashboard took too long on 500 tickets: {elapsed:.3f}s")
+        self.assertIn("| `TKT-0500` | P2 | chore | `done` | r2 | APPROVE | PASS | `pm` | Ticket 500 |", md)
+
+    def test_unresolved_blockers_optional_map_and_list_next_equivalence(self) -> None:
+        mod = self._load_module()
+        board = mod.default_board("BlockerMapTest")
+        t1 = {"id": "TKT-001", "status": "done", "blocked_by": []}
+        t2 = {"id": "TKT-002", "status": "in_progress", "blocked_by": []}
+        t3 = {"id": "TKT-003", "status": "ready", "blocked_by": ["TKT-001", "TKT-002", "TKT-999"]}
+        board["tickets"] = [t1, t2, t3]
+
+        # Backward-compatible 2-argument call
+        self.assertEqual(mod.unresolved_blockers(board, t3), ["TKT-002", "TKT-999"])
+        # Prebuilt map 3-argument call returns identical result
+        by_id = {t["id"]: t for t in board["tickets"]}
+        self.assertEqual(mod.unresolved_blockers(board, t3, tickets_by_id=by_id), ["TKT-002", "TKT-999"])
+        # Explicitly empty prebuilt map is respected (not ignored via falsiness)
+        self.assertEqual(mod.unresolved_blockers(board, t3, tickets_by_id={}), ["TKT-001", "TKT-002", "TKT-999"])
+
+        # CLI verification: `ticket list` with status filter still resolves blockers outside filter, and `ticket next` excludes blocked
+        self.run_cli("init", "--project", "ListNextTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Dep", "--type", "chore", "--arch-required", "false", "--requires-code", "false", "--ac", "Done")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Blocked", "--type", "chore", "--arch-required", "false", "--blocked-by", "TKT-001", "--ac", "Unblocked")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+
+        # TKT-002 is `ready`, TKT-001 is `in_progress`; filtering `--status ready` must still report TKT-001 as blocker
+        listed = self.run_cli("ticket", "list", "--status", "ready").stdout
+        self.assertIn("TKT-002", listed)
+        self.assertIn("[blocked by TKT-001]", listed)
+
+        # `ticket next --role developer` must return TKT-001 (in_progress) and exclude blocked TKT-002
+        nxt = self.run_json("ticket", "next", "--role", "developer")
+        self.assertEqual([t["id"] for t in nxt], ["TKT-001"])
+
+        # Once TKT-001 is done, TKT-002 becomes unblocked in both `ticket list` and `ticket next`
+        self.run_cli("ticket", "transition", "--actor", "pm", "TKT-001", "--to", "done")
+        listed_after = self.run_cli("ticket", "list", "--status", "ready").stdout
+        self.assertIn("TKT-002", listed_after)
+        self.assertNotIn("[blocked by", listed_after)
+        nxt_after = self.run_json("ticket", "next", "--role", "developer")
+        self.assertEqual([t["id"] for t in nxt_after], ["TKT-002"])
+
+    # ------------------------------------------------------------------
+    # TKT-003: --max-cycles Validation & Re-init Preservation
+    # ------------------------------------------------------------------
+
+    def test_init_max_cycles_validation_fresh_and_existing_non_destructive(self) -> None:
+        mod = self._load_module()
+
+        # 1. Fresh workspace: 0 and negative values rejected with exit code 2 without creating .agent-team/
+        for bad in ("0", "-1", "-42"):
+            with self.subTest(fresh_bad_max_cycles=bad):
+                self._assert_board_error_cli(("init", "--project", "BadFresh", "--max-cycles", bad), "max-cycles")
+                self.assertFalse((self.root / ".agent-team").exists(), f".agent-team should not be created for --max-cycles {bad}")
+
+        # 2. Existing workspace: invalid values rejected without mutating board.json or BOARD.md byte-for-byte
+        self.run_cli("init", "--project", "KeepIntact", "--max-cycles", "5")
+        board_path = self._board_path()
+        dash_path = self._dashboard_path()
+        orig_board_bytes = board_path.read_bytes()
+        orig_dash_bytes = dash_path.read_bytes()
+
+        for args in (
+            ("init", "--max-cycles", "0"),
+            ("init", "--max-cycles", "-1"),
+            ("init", "--project", "ShouldNotMutate", "--max-cycles", "0"),
+            ("init", "--project", "ShouldNotMutate", "--max-cycles", "-7"),
+        ):
+            with self.subTest(existing_invalid_args=args):
+                self._assert_board_error_cli(args, "max-cycles")
+                self.assertEqual(board_path.read_bytes(), orig_board_bytes)
+                self.assertEqual(dash_path.read_bytes(), orig_dash_bytes)
+
+        # 3. Direct helper validation rejects 0, negatives, booleans, and non-ints
+        for bad_val in (0, -1, -100, True, False, "3", 1.5, None):
+            with self.subTest(direct_bad_val=bad_val):
+                with self.assertRaises(mod.BoardError):
+                    mod.validate_max_cycles(bad_val)
+                with self.assertRaises(mod.BoardError):
+                    mod.default_board("InvalidBoard", max_cycles=bad_val)
+
+        # Direct locked_board(create_if_missing=True, max_cycles=0) does not create .agent-team/
+        fresh_dir = self.root / "fresh_direct"
+        fresh_dir.mkdir()
+        with self.assertRaises(mod.BoardError):
+            with mod.locked_board(fresh_dir, create_if_missing=True, max_cycles=0):
+                pass
+        self.assertFalse((fresh_dir / ".agent-team").exists())
+
+    def test_init_max_cycles_default_preservation_and_override(self) -> None:
+        # 1. Fresh init without --max-cycles defaults to 3
+        fresh_root = self.root / "fresh_default"
+        fresh_root.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(fresh_root), "init", "--project", "DefaultProj", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["initialized"])
+        self.assertEqual(res["max_cycles"], 3)
+        disk_default = json.loads((fresh_root / ".agent-team" / "board.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_default["config"]["max_cycles"], 3)
+
+        # 2. Fresh init with custom --max-cycles 5
+        init5 = self.run_json("init", "--project", "CustomProj", "--max-cycles", "5")
+        self.assertTrue(init5["initialized"])
+        self.assertEqual(init5["max_cycles"], 5)
+
+        # 3. Re-init without --max-cycles preserves custom max_cycles=5
+        reinit_plain = self.run_json("init")
+        self.assertFalse(reinit_plain["initialized"])
+        self.assertEqual(reinit_plain["project"], "CustomProj")
+        self.assertEqual(reinit_plain["max_cycles"], 5)
+        self.assertEqual(json.loads(self._board_path().read_text(encoding="utf-8"))["config"]["max_cycles"], 5)
+
+        # 4. Re-init with --project only preserves custom max_cycles=5
+        reinit_rename = self.run_json("init", "--project", "RenamedProj")
+        self.assertFalse(reinit_rename["initialized"])
+        self.assertEqual(reinit_rename["project"], "RenamedProj")
+        self.assertEqual(reinit_rename["max_cycles"], 5)
+        self.assertEqual(json.loads(self._board_path().read_text(encoding="utf-8"))["config"]["max_cycles"], 5)
+        self.assertIn("Max review/QA cycles before escalation: `5`", self._dashboard_path().read_text(encoding="utf-8"))
+
+        # 5. Explicit --max-cycles N (N >= 1) updates existing board cleanly (including boundary N = 1)
+        for new_cycles in (7, 1):
+            with self.subTest(override_max_cycles=new_cycles):
+                updated = self.run_json("init", "--max-cycles", str(new_cycles))
+                self.assertFalse(updated["initialized"])
+                self.assertEqual(updated["project"], "RenamedProj")
+                self.assertEqual(updated["max_cycles"], new_cycles)
+                self.assertEqual(
+                    json.loads(self._board_path().read_text(encoding="utf-8"))["config"]["max_cycles"],
+                    new_cycles,
+                )
+                self.assertIn(
+                    f"Max review/QA cycles before escalation: `{new_cycles}`",
+                    self._dashboard_path().read_text(encoding="utf-8"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
