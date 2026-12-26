@@ -2,3 +2,5 @@
 .build/
 .swiftpm/
 .agent-team/
+__pycache__/
+*.pyc

@@ -1,0 +1,16 @@
+{
+  "agent-team-role-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content|edit_file|create_file|delete_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/skills/agent-team-workflow/scripts/role_guard_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

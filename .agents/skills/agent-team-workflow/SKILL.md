@@ -67,9 +67,15 @@ in each subagent's task prompt. Keep a roster map of `{role -> conversationId}`
 and **reuse existing idle subagents via `send_message`** rather than spawning
 duplicates so each specialist retains context across turns.
 
-### 3. Choose the Operating Mode
+### 3. Choose the Right Execution Tier (Auto-Tier by Complexity)
 
-Select the lightest mode that satisfies the user's goal:
+Avoid heavy multi-agent ceremony on small fixes. Pick the lightest tier that protects quality:
+
+| Tier | When to Use | Agents Invoked | Automation / Hook |
+| :--- | :--- | :--- | :--- |
+| **Solo** | Typos, doc tweaks, `<30`-line single-file edits, zero API impact | Primary agent directly (run tests & finish) | No subagent fan-out |
+| **Trio** | `30–150`-line isolated bugs/chores, no public API or schema change | `developer` → combined `Reviewer + QA` | [`scripts/orchestrate_workflow.py`](./scripts/orchestrate_workflow.py) (`tier="trio"`) |
+| **Full 6-Agent** | New features, public API changes, cross-module refactors, schema/concurrency/security work | `pm` → `architect` (ADR) → `developer` → `code-reviewer` → `qa` → `pm` | [`scripts/orchestrate_workflow.py`](./scripts/orchestrate_workflow.py) (`tier="full"`) |
 
 1. **Full Delivery Cycle** _(features, API changes, multi-module work)_:
    1. **Intake (`pm`)**: PM converts user goals and any pending agent `REQ-*` items into prioritized `TKT-*` tickets with measurable acceptance criteria (`status: arch_review`).
@@ -84,11 +90,17 @@ Select the lightest mode that satisfies the user's goal:
    6. **Closeout & Triage (`pm`)**: PM verifies acceptance criteria, moves `qa_passed -> done`, triages any new `REQ-*` requests filed by Architect/Developer/Reviewer/QA during the cycle, and reports sprint status to Coordinator.
    7. **Report (`coordinator`)**: Run `team_board.py audit` and deliver a crisp executive summary + link to `.agent-team/BOARD.md` to the user.
 
-2. **Fast Track** _(small isolated bug fix, typo, or chore with no API impact)_:
-   - PM creates ticket with `--arch-required false` (`status: ready`) -> `developer` -> `code-reviewer` -> `qa` -> `pm` closeout.
+2. **Fast Track / Trio** _(small isolated bug fix or chore with no API impact)_:
+   - PM creates ticket with `--arch-required false` (`status: ready`) -> `developer` -> combined Reviewer/QA (or `code-reviewer` + `qa`) -> closeout.
 
 3. **Architecture & Scalability Audit Sweep** _(proactive codebase health pass)_:
    - `architect` audits modules for API ergonomics, coupling, and scalability bottlenecks -> writes ADRs & submits prioritized `REQ-*` items -> `pm` triages into a ranked backlog -> Coordinator presents the roadmap to the user (or immediately executes top P0/P1 items if running under `/goal`).
+
+### 4. Parallel `git worktree` Isolation & Hard Role Guards (Optional)
+
+- **Parallel tickets:** `team_board.py` resolves the common git repo root via `git rev-parse --git-common-dir`, so linked `git worktree` checkouts share a single `.agent-team/board.json` and `.lock`. Assign `--branch`, `--worktree-path`, and `--base-commit` via `ticket update` — `team_board.py` blocks two `in_progress` tickets from claiming the same `worktree_path`.
+- **Platform-enforced write boundaries:** Copy [templates/hooks.json](./templates/hooks.json) into `.agents/hooks.json` to enable [`scripts/role_guard_hook.py`](./scripts/role_guard_hook.py). When `AGENT_TEAM_ROLE` (or `.agent-team/active_role`) is set, writes outside each role's allowed paths are blocked at `PreToolUse`.
+- **Deterministic routing:** Run `team_board.py next-step <TKT-ID> --json` to get the exact next role, recommended tier, and command without manual status checks.
 
 ---
 
@@ -120,6 +132,10 @@ Select the lightest mode that satisfies the user's goal:
 - Templates:
   - [templates/adr-template.md](./templates/adr-template.md)
   - [templates/handoff-envelope.md](./templates/handoff-envelope.md)
-- CLI engine & self-test:
+  - [templates/hooks.json](./templates/hooks.json)
+- Scripts & tests:
   - [scripts/team_board.py](./scripts/team_board.py)
   - [scripts/test_team_board.py](./scripts/test_team_board.py)
+  - [scripts/role_guard_hook.py](./scripts/role_guard_hook.py)
+  - [scripts/test_role_guard_hook.py](./scripts/test_role_guard_hook.py)
+  - [scripts/orchestrate_workflow.py](./scripts/orchestrate_workflow.py)

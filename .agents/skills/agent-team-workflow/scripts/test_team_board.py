@@ -1175,7 +1175,252 @@ class TeamBoardTest(unittest.TestCase):
                 )
 
 
+    def test_cmd_audit_preindexed_reviews_qa_parity(self) -> None:
+        base_board = self._init_and_load_raw()
+        board = dict(base_board)
+        board["tickets"] = [
+            # 1. Valid done ticket: earlier rejection superseded by latest approve/pass on r2
+            {
+                "id": "TKT-001", "status": "done", "requires_code": True,
+                "code_revision": 2, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 2. Superseded approval: approve/pass on r1 followed by request_changes/fail on r1
+            {
+                "id": "TKT-002", "status": "done", "requires_code": True,
+                "code_revision": 1, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 3. Stale approval: approve/pass on r1 while ticket is at r2
+            {
+                "id": "TKT-003", "status": "done", "requires_code": True,
+                "code_revision": 2, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 4. Missing review and QA records on r1
+            {
+                "id": "TKT-004", "status": "done", "requires_code": True,
+                "code_revision": 1, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 5. Bool/None code_revision on review/QA records must NOT match integer r1
+            {
+                "id": "TKT-005", "status": "done", "requires_code": True,
+                "code_revision": 1, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 6. Malformed non-dict entries + dict missing id (still matches latest like latest_review_for)
+            {
+                "id": "TKT-006", "status": "done", "requires_code": True,
+                "code_revision": 1, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 7. Forced done ticket with rev 0 is allowed without review/QA
+            {
+                "id": "TKT-007", "status": "done", "requires_code": True,
+                "code_revision": 0, "blocked_by": [], "adr_ids": [],
+                "history": [{"status": "done", "note": "[FORCED: emergency release]"}],
+            },
+            # 8. Non-forced done ticket with rev 0 reports invalid code_revision
+            {
+                "id": "TKT-008", "status": "done", "requires_code": True,
+                "code_revision": 0, "blocked_by": [], "adr_ids": [], "history": [],
+            },
+            # 9. Active ticket with escalation_required emits warning + participates in cycle check
+            {
+                "id": "TKT-009", "status": "in_progress", "requires_code": True,
+                "code_revision": 0, "blocked_by": ["TKT-010"], "adr_ids": [],
+                "escalation_required": True, "review_cycles": 3, "qa_cycles": 1,
+            },
+            {
+                "id": "TKT-010", "status": "in_progress", "requires_code": True,
+                "code_revision": 0, "blocked_by": ["TKT-009"], "adr_ids": [],
+                "escalation_required": False,
+            },
+        ]
+        board["reviews"] = [
+            "malformed-non-dict",
+            None,
+            {"id": "REV-001", "ticket_id": "TKT-001", "code_revision": 2, "verdict": "request_changes"},
+            {"id": "REV-002", "ticket_id": "TKT-001", "code_revision": 2, "verdict": "approve"},
+            {"id": "REV-003", "ticket_id": "TKT-002", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-004", "ticket_id": "TKT-002", "code_revision": 1, "verdict": "request_changes"},
+            {"id": "REV-005", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-006", "ticket_id": "TKT-005", "code_revision": True, "verdict": "approve"},
+            {"id": "REV-007", "ticket_id": "TKT-005", "code_revision": None, "verdict": "approve"},
+            {"ticket_id": "TKT-006", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-BAD-TID", "ticket_id": 123, "code_revision": 1, "verdict": "approve"},
+        ]
+        board["qa_runs"] = [
+            42,
+            None,
+            {"id": "QA-001", "ticket_id": "TKT-001", "code_revision": 2, "verdict": "fail"},
+            {"id": "QA-002", "ticket_id": "TKT-001", "code_revision": 2, "verdict": "pass"},
+            {"id": "QA-003", "ticket_id": "TKT-002", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-004", "ticket_id": "TKT-002", "code_revision": 1, "verdict": "fail"},
+            {"id": "QA-005", "ticket_id": "TKT-003", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-006", "ticket_id": "TKT-005", "code_revision": True, "verdict": "pass"},
+            {"id": "QA-007", "ticket_id": "TKT-005", "code_revision": None, "verdict": "pass"},
+            {"ticket_id": "TKT-006", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-BAD-TID", "ticket_id": ["TKT-005"], "code_revision": 1, "verdict": "pass"},
+        ]
+        self._write_board_json(board)
+
+        proc = self.run_cli("audit", "--json", expect_ok=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        errors = report["errors"]
+        warnings = report["warnings"]
+
+        # Valid TKT-001, malformed-id-matched TKT-006, and forced TKT-007 produce no gate errors
+        for ok_tid in ("TKT-001", "TKT-006", "TKT-007"):
+            self.assertFalse(any(e.startswith(f"{ok_tid}:") for e in errors), f"Unexpected error for {ok_tid}: {errors}")
+
+        # Expected errors for TKT-002..TKT-005, TKT-008, malformed review/qa entries, and cycle
+        expected_error_substrings = [
+            "TKT-002: marked done without Code Reviewer APPROVE on r1",
+            "TKT-002: marked done without QA PASS on r1",
+            "TKT-003: marked done without Code Reviewer APPROVE on r2",
+            "TKT-003: marked done without QA PASS on r2",
+            "TKT-004: marked done without Code Reviewer APPROVE on r1",
+            "TKT-004: marked done without QA PASS on r1",
+            "TKT-005: marked done without Code Reviewer APPROVE on r1",
+            "TKT-005: marked done without QA PASS on r1",
+            "TKT-008: marked done with invalid code_revision 0 (expected integer >= 1)",
+            "reviews[0]: expected object (dict)",
+            "reviews[1]: expected object (dict)",
+            "reviews[9]: missing or invalid non-empty string 'id'",
+            "qa_runs[0]: expected object (dict)",
+            "qa_runs[1]: expected object (dict)",
+            "qa_runs[9]: missing or invalid non-empty string 'id'",
+            "Dependency cycle detected involving",
+        ]
+        for sub in expected_error_substrings:
+            self.assertTrue(any(sub in e for e in errors), f"Missing expected error {sub!r} in {errors}")
+
+        self.assertTrue(
+            any("TKT-009: escalation flag active (review_cycles=3, qa_cycles=1)" in w for w in warnings),
+            warnings,
+        )
+
+    def test_cmd_audit_scale_benchmark_slo(self) -> None:
+        import argparse
+        import contextlib
+        import io
+        import time
+
+        mod = self._load_module()
+        board = mod.default_board("AuditScaleTest")
+        n_tickets = 500
+        for i in range(1, n_tickets + 1):
+            tid = f"TKT-{i:04d}"
+            board["tickets"].append({
+                "id": tid, "title": f"Ticket {i}", "type": "chore", "priority": "P2",
+                "status": "done", "requires_code": True, "code_revision": 2,
+                "owner": "pm", "review_cycles": 1, "qa_cycles": 1, "escalation_required": False,
+                "blocked_by": [f"TKT-{i - 1:04d}"] if i > 1 else [],
+                "adr_ids": [],
+                "history": [],
+            })
+            board["reviews"].extend([
+                {"id": f"REV-{i:04d}A", "ticket_id": tid, "code_revision": 1, "verdict": "request_changes"},
+                {"id": f"REV-{i:04d}B", "ticket_id": tid, "code_revision": 1, "verdict": "approve"},
+                {"id": f"REV-{i:04d}C", "ticket_id": tid, "code_revision": 2, "verdict": "request_changes"},
+                {"id": f"REV-{i:04d}D", "ticket_id": tid, "code_revision": 2, "verdict": "approve"},
+            ])
+            board["qa_runs"].extend([
+                {"id": f"QA-{i:04d}A", "ticket_id": tid, "code_revision": 1, "verdict": "fail"},
+                {"id": f"QA-{i:04d}B", "ticket_id": tid, "code_revision": 1, "verdict": "pass"},
+                {"id": f"QA-{i:04d}C", "ticket_id": tid, "code_revision": 2, "verdict": "fail"},
+                {"id": f"QA-{i:04d}D", "ticket_id": tid, "code_revision": 2, "verdict": "pass"},
+            ])
+        self.assertEqual(len(board["tickets"]), 500)
+        self.assertEqual(len(board["reviews"]), 2000)
+        self.assertEqual(len(board["qa_runs"]), 2000)
+
+        self._board_path().parent.mkdir(parents=True, exist_ok=True)
+        self._write_board_json(board)
+        args = argparse.Namespace(json=True)
+        samples_ms: list[float] = []
+        last_out = ""
+        for _ in range(10):
+            buf = io.StringIO()
+            t0 = time.perf_counter()
+            with contextlib.redirect_stdout(buf):
+                mod.cmd_audit(args, self.root)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            last_out = buf.getvalue()
+
+        report = json.loads(last_out)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["errors"], [])
+        samples_ms.sort()
+        p95_ms = samples_ms[int(0.95 * (len(samples_ms) - 1))]
+        self.assertLessEqual(
+            p95_ms,
+            120.0,
+            f"cmd_audit p95 exceeded ADR-002 §6.3 SLO (120 ms): p95={p95_ms:.2f} ms, samples={samples_ms}",
+        )
+
+    def test_detect_workspace_root_shares_git_worktree_common_dir(self) -> None:
+        mod = self._load_module()
+        repo = self.root / "main_repo"
+        wt = self.root / "linked_wt"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-branch", str(wt)], check=True)
+
+        import os
+        old_cwd = os.getcwd()
+        env_backup = os.environ.pop("AGENT_TEAM_ROOT", None)
+        try:
+            os.chdir(wt)
+            resolved = mod.detect_workspace_root(None)
+            self.assertEqual(resolved, repo.resolve())
+        finally:
+            os.chdir(old_cwd)
+            if env_backup is not None:
+                os.environ["AGENT_TEAM_ROOT"] = env_backup
+            subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], check=False)
+
+    def test_worktree_collision_prevention(self) -> None:
+        self.run_cli("init", "--project", "WorktreeTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Task A", "--arch-required", "false", "--ac", "Done A")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Task B", "--arch-required", "false", "--ac", "Done B")
+
+        wt1 = str(self.root / "wt-a")
+        wt2 = str(self.root / "wt-b")
+        self.run_cli("ticket", "update", "--actor", "developer", "TKT-001", "--branch", "feat/a", "--worktree-path", wt1, "--base-commit", "abc123")
+        self.run_cli("ticket", "update", "--actor", "developer", "TKT-002", "--branch", "feat/b", "--worktree-path", wt1)
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+
+        # Starting TKT-002 on the same worktree path MUST fail.
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-002", "--to", "in_progress", expect_ok=False)
+
+        # Assigning a distinct worktree lets TKT-002 proceed in parallel.
+        self.run_cli("ticket", "update", "--actor", "developer", "TKT-002", "--worktree-path", wt2)
+        t2 = self.run_json("ticket", "transition", "--actor", "developer", "TKT-002", "--to", "in_progress")
+        self.assertEqual(t2["status"], "in_progress")
+
+    def test_next_step_deterministic_router(self) -> None:
+        self.run_cli("init", "--project", "RouterTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Feature X", "--type", "feature", "--arch-required", "true", "--ac", "Works")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Bug Y", "--type", "bug", "--arch-required", "false", "--ac", "Fixed")
+
+        s1 = self.run_json("next-step", "TKT-001")
+        self.assertEqual(s1["tier"], "full")
+        self.assertEqual(s1["next_role"], "architect")
+
+        s2 = self.run_json("next-step", "TKT-002")
+        self.assertEqual(s2["tier"], "trio")
+        self.assertEqual(s2["next_role"], "developer")
+
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-002", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-002", "--to", "in_review")
+        s2_rev = self.run_json("next-step", "TKT-002")
+        self.assertEqual(s2_rev["next_role"], "code-reviewer")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-

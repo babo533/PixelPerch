@@ -159,6 +159,24 @@ def detect_workspace_root(explicit_root: str | None = None) -> Path:
         return Path(env_root).expanduser().resolve()
     cwd = Path.cwd().resolve()
     try:
+        # Resolve the common git directory so linked `git worktree` checkouts
+        # share one .agent-team/board.json and .lock instead of splitting state.
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            common_dir = Path(res.stdout.strip())
+            if not common_dir.is_absolute():
+                common_dir = (cwd / common_dir).resolve()
+            else:
+                common_dir = common_dir.resolve()
+            if common_dir.name == ".git":
+                return common_dir.parent
+            return common_dir
         res = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=str(cwd),
@@ -940,6 +958,22 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
         if args.owner is not None:
             ticket["owner"] = args.owner or None
             changes.append(f"owner={ticket['owner']}")
+        if getattr(args, "branch", None) is not None:
+            ticket["branch"] = args.branch.strip() or None
+            changes.append(f"branch={ticket['branch']}")
+        if getattr(args, "base_commit", None) is not None:
+            ticket["base_commit"] = args.base_commit.strip() or None
+            changes.append(f"base_commit={ticket['base_commit']}")
+        if getattr(args, "worktree_path", None) is not None:
+            new_wt = str(Path(args.worktree_path).expanduser().resolve()) if args.worktree_path.strip() else None
+            if new_wt and ticket.get("status") == "in_progress":
+                for other in board["tickets"]:
+                    if other["id"] != ticket["id"] and other.get("status") == "in_progress" and other.get("worktree_path") == new_wt:
+                        raise BoardError(
+                            f"Worktree collision: '{new_wt}' is already claimed by active ticket {other['id']}."
+                        )
+            ticket["worktree_path"] = new_wt
+            changes.append(f"worktree_path={new_wt}")
         if args.arch_required is not None:
             validate_actor(args.actor, {"pm", "architect", "coordinator"}, "toggle arch_required")
             ticket["arch_required"] = args.arch_required
@@ -1032,6 +1066,13 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
                 raise BoardError(
                     f"Ticket {ticket['id']} requires architecture review (`arch_review`) before implementation."
                 )
+            wt = ticket.get("worktree_path")
+            if wt:
+                for other in board["tickets"]:
+                    if other["id"] != ticket["id"] and other.get("status") == "in_progress" and other.get("worktree_path") == wt:
+                        raise BoardError(
+                            f"Cannot start {ticket['id']}: worktree '{wt}' is already claimed by active ticket {other['id']}."
+                        )
             ticket["owner"] = "developer"
 
         # Gate 2: Moving arch_review -> ready requires architect or coordinator+force
@@ -1134,6 +1175,142 @@ def cmd_ticket_next(args: argparse.Namespace, root: Path) -> None:
         return
     for t in candidates:
         print(f"{t['id']} | {t['priority']} | {t['status']:17s} | r{t['code_revision']} | {t['title']}")
+
+
+def cmd_next_step(args: argparse.Namespace, root: Path) -> None:
+    """Return the deterministic next role, recommended tier, and action for a ticket."""
+    board = load_board_readonly(root)
+    ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
+    status = ticket["status"]
+    tid = ticket["id"]
+    blockers = unresolved_blockers(board, ticket)
+
+    if ticket.get("arch_required") or ticket["type"] in ("feature", "architecture"):
+        tier = "full"
+    elif ticket["type"] in ("bug", "chore", "qa-gap"):
+        tier = "trio"
+    else:
+        tier = "solo"
+
+    if ticket.get("escalation_required") and status in ACTIVE_STATUSES:
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "coordinator",
+            "action": "arbitrate_escalation",
+            "reason": f"Escalation limit reached (review_cycles={ticket.get('review_cycles', 0)}, qa_cycles={ticket.get('qa_cycles', 0)}).",
+            "suggested_command": f"team_board.py ticket show {tid} --json",
+        }
+    elif blockers and status in ("ready", "changes_requested"):
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "pm",
+            "action": "wait_for_blockers",
+            "reason": f"Blocked by unfinished tickets: {', '.join(blockers)}.",
+            "suggested_command": f"team_board.py ticket show {blockers[0]} --json",
+        }
+    elif status in ("intake", "backlog"):
+        target = "arch_review" if ticket.get("arch_required") else "ready"
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "pm",
+            "action": f"promote_to_{target}",
+            "reason": "Refine acceptance criteria and promote ticket out of backlog.",
+            "suggested_command": f"team_board.py ticket transition --actor pm {tid} --to {target}",
+        }
+    elif status == "arch_review":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "architect",
+            "action": "author_adr_and_approve",
+            "reason": "Design API/scalability contract, link ADR, and transition to ready.",
+            "suggested_command": f"team_board.py ticket transition --actor architect {tid} --to ready --note \"Approved per ADR-XXX\"",
+        }
+    elif status in ("ready", "changes_requested"):
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "developer",
+            "action": "implement_and_submit_review",
+            "reason": "Implement scoped changes + unit tests and submit revision to in_review.",
+            "suggested_command": f"team_board.py ticket transition --actor developer {tid} --to in_progress",
+        }
+    elif status == "in_progress":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "developer",
+            "action": "finish_and_submit_review",
+            "reason": "Complete implementation/tests and transition to in_review.",
+            "suggested_command": f"team_board.py ticket transition --actor developer {tid} --to in_review --note \"Ready for review\"",
+        }
+    elif status == "in_review":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "code-reviewer",
+            "action": "audit_diff",
+            "reason": f"Audit code revision r{ticket.get('code_revision', 0)} (strictly read-only).",
+            "suggested_command": f"team_board.py review submit --actor code-reviewer --recorded-by coordinator {tid} --verdict approve --summary \"...\"",
+        }
+    elif status == "in_qa":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "qa",
+            "action": "verify_and_record_qa",
+            "reason": f"Verify code revision r{ticket.get('code_revision', 0)} against acceptance criteria.",
+            "suggested_command": f"team_board.py qa submit --actor qa {tid} --verdict pass --summary \"...\"",
+        }
+    elif status == "qa_passed":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "pm",
+            "action": "close_ticket",
+            "reason": "All review & QA gates passed; close ticket as done.",
+            "suggested_command": f"team_board.py ticket transition --actor pm {tid} --to done",
+        }
+    elif status == "blocked":
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "coordinator",
+            "action": "unblock_ticket",
+            "reason": "Resolve external/technical blocker before resuming.",
+            "suggested_command": f"team_board.py ticket show {tid} --json",
+        }
+    else:
+        step = {
+            "ticket_id": tid,
+            "status": status,
+            "tier": tier,
+            "next_role": "none",
+            "action": "terminal",
+            "reason": f"Ticket is in terminal status '{status}'.",
+            "suggested_command": None,
+        }
+
+    if args.json:
+        emit(step, True)
+    else:
+        print(f"{tid} [{status} | tier={tier}] -> next_role={step['next_role']} action={step['action']}")
+        print(f"  Reason: {step['reason']}")
+        if step["suggested_command"]:
+            print(f"  Command: {step['suggested_command']}")
 
 
 def cmd_request_create(args: argparse.Namespace, root: Path) -> None:
@@ -1631,6 +1808,8 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
 
     ticket_ids = {t["id"] for t in valid_tickets}
     adr_ids = {a["id"] for a in valid_adrs}
+    latest_reviews_by_rev, _ = _index_latest_records(board["reviews"])
+    latest_qa_by_rev, _ = _index_latest_records(board["qa_runs"])
 
     for t in valid_tickets:
         blocked_by = t.get("blocked_by", [])
@@ -1674,8 +1853,8 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
                         f"{t['id']}: marked done with invalid code_revision {rev!r} (expected integer >= 1)"
                     )
                 else:
-                    lr = latest_review_for(board, t["id"], rev)
-                    lq = latest_qa_for(board, t["id"], rev)
+                    lr = latest_reviews_by_rev.get((t["id"], rev))
+                    lq = latest_qa_by_rev.get((t["id"], rev))
                     if not lr or lr.get("verdict") != "approve":
                         errors.append(f"{t['id']}: marked done without Code Reviewer APPROVE on r{rev}")
                     if not lq or lq.get("verdict") != "pass":
@@ -1771,6 +1950,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="Validate board state, references, gates, and dependency graph.")
     p_audit.add_argument("--json", action="store_true")
 
+    # next-step
+    p_ns = sub.add_parser("next-step", help="Return deterministic next role, tier, and command for a ticket.")
+    p_ns.add_argument("ticket_id")
+    p_ns.add_argument("--json", action="store_true")
+
     # ticket
     p_tkt = sub.add_parser("ticket", help="Create, inspect, update, and transition tickets.")
     tkt_sub = p_tkt.add_subparsers(dest="ticket_cmd", required=True)
@@ -1807,6 +1991,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tu.add_argument("--priority", choices=PRIORITIES)
     p_tu.add_argument("--desc")
     p_tu.add_argument("--owner")
+    p_tu.add_argument("--branch", help="Optional git branch assigned to this ticket (additive v1.1).")
+    p_tu.add_argument("--worktree-path", help="Optional linked git worktree path (unique among in_progress tickets).")
+    p_tu.add_argument("--base-commit", help="Optional base commit SHA for per-worktree diffs.")
     p_tu.add_argument("--arch-required", type=parse_bool, default=None)
     p_tu.add_argument("--requires-code", type=parse_bool, default=None)
     p_tu.add_argument("--add-ac", action="append")
@@ -1952,6 +2139,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd_render(args, root)
         elif cmd == "audit":
             cmd_audit(args, root)
+        elif cmd == "next-step":
+            cmd_next_step(args, root)
         elif cmd == "ticket":
             {
                 "create": cmd_ticket_create,
