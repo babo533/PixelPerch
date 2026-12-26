@@ -261,7 +261,7 @@ private final class SequencedCommandRunner: CommandRunner, @unchecked Sendable {
     // Emit >128KB to BOTH stdout and stderr concurrently to exceed typical 16KB-64KB OS pipe buffers.
     let result = try runner.run(
         executable: "/bin/sh",
-        arguments: ["-c", "python3 -c 'import sys; sys.stdout.write(\"O\"*150000); sys.stdout.flush(); sys.stderr.write(\"E\"*150000); sys.stderr.flush()'"]
+        arguments: ["-c", "head -c 150000 /dev/zero | tr '\\0' 'O'; head -c 150000 /dev/zero | tr '\\0' 'E' >&2"]
     )
     #expect(result.exitCode == 0)
     #expect(result.stdout.count == 150_000)
