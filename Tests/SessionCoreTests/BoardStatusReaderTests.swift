@@ -100,14 +100,17 @@ final class BoardStatusReaderTests: XCTestCase {
         let reader = BoardStatusReader(maxFileBytes: 128)
 
         try Data("{\"schema_version\":\"2.0\"}".utf8).write(to: boardFile)
-        XCTAssertEqual(await reader.read(fromRepositoryRoot: repo), .incompatibleSchema(found: "2.0"))
+        let incompatible = await reader.read(fromRepositoryRoot: repo)
+        XCTAssertEqual(incompatible, .incompatibleSchema(found: "2.0"))
 
         try Data("{broken json".utf8).write(to: boardFile)
-        XCTAssertEqual(await reader.read(fromRepositoryRoot: repo), .malformed)
+        let malformed = await reader.read(fromRepositoryRoot: repo)
+        XCTAssertEqual(malformed, .malformed)
 
         let oversized = Data(repeating: UInt8(ascii: "x"), count: 256)
         try oversized.write(to: boardFile)
-        XCTAssertEqual(await reader.read(fromRepositoryRoot: repo), .tooLarge(bytes: 256))
+        let tooLarge = await reader.read(fromRepositoryRoot: repo)
+        XCTAssertEqual(tooLarge, .tooLarge(bytes: 256))
     }
 
     func testSymlinkRefused() async throws {
@@ -123,6 +126,7 @@ final class BoardStatusReaderTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: boardLink, withDestinationURL: outside)
 
         let reader = BoardStatusReader()
-        XCTAssertEqual(await reader.read(fromRepositoryRoot: repo), .unreadable)
+        let symlinkResult = await reader.read(fromRepositoryRoot: repo)
+        XCTAssertEqual(symlinkResult, .unreadable)
     }
 }
