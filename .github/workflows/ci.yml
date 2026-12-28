@@ -43,3 +43,31 @@ jobs:
           .build/debug/perch privacy --json
           python3 -c 'import os, subprocess; r, w = os.pipe(); p = subprocess.Popen([".build/debug/perch", "hook", "--help"], stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE); os.close(r); assert p.wait(timeout=2) == 0; os.close(w)'
           .build/debug/perch-discover --json
+
+  test-agent-workflow:
+    name: Agent Team Workflow Tests (Python)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Python unit tests
+        run: |
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info >= (3, 10), f"Python 3.10+ required, got {sys.version}"'
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .agents/skills/agent-team-workflow/scripts -p 'test_*.py' -v
+      - name: Smoke test team_board.py in isolated temp dir
+        run: |
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/agent-team-workflow/scripts/team_board.py --root "$TMPDIR" init --project ci-smoke
+          AUDIT_JSON="$(PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/agent-team-workflow/scripts/team_board.py --root "$TMPDIR" audit --json)"
+          printf '%s\n' "$AUDIT_JSON"
+          python3 -c 'import json, sys; data = json.loads(sys.argv[1]); assert data.get("ok") is True and data.get("errors") == [], data' "$AUDIT_JSON"
+      - name: Verify repository hygiene
+        run: |
+          git check-ignore -q .agent-team/
+          git check-ignore -q .agent-team/board.json
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Unexpected dirty working tree after workflow tests:"
+            git status --short
+            exit 1
+          fi
