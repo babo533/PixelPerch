@@ -550,7 +550,7 @@ private enum PixelSpriteImageCache {
         return image
     }
 
-    private static func makeCGImage(from grid: ClassicCrewSprites.PixelGrid) -> CGImage? {
+    private static func makeCGImage(from grid: ClassicCrewSprites.SpriteGrid) -> CGImage? {
         let width = grid.width
         let height = grid.height
         guard width > 0, height > 0 else { return nil }
