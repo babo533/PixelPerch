@@ -81,6 +81,7 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     public static let expandedWidth: Double = 408
     public static let expandedBodyHeight: Double = 278
     public static let expandedOverflowExtraHeight: Double = 46
+    public static let expandedAgentTeamExtraHeight: Double = 26
 
     public let screenFrame: NotchRect
     public let visibleFrame: NotchRect
@@ -188,8 +189,9 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Sleek dark obsidian tray extending down from the notch with the grassy island & crew.
-    public func expandedFrame(hasOverflow: Bool) -> NotchRect {
-        let extraHeight = hasOverflow ? Self.expandedOverflowExtraHeight : 0.0
+    public func expandedFrame(hasOverflow: Bool, hasAgentTeamRow: Bool = false) -> NotchRect {
+        let extraHeight = (hasOverflow ? Self.expandedOverflowExtraHeight : 0.0)
+            + (hasAgentTeamRow ? Self.expandedAgentTeamExtraHeight : 0.0)
         let height = notchHeight + Self.expandedBodyHeight + extraHeight
         return topAnchoredFrame(width: Self.expandedWidth, height: height)
     }
@@ -198,7 +200,8 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     public func frame(
         for visualState: NotchVisualState,
         sessionCount: Int,
-        hasOverflow: Bool
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false
     ) -> NotchRect {
         switch visualState {
         case .collapsed:
@@ -206,7 +209,7 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
         case .peeking:
             return peekingFrame()
         case .expanded:
-            return expandedFrame(hasOverflow: hasOverflow)
+            return expandedFrame(hasOverflow: hasOverflow, hasAgentTeamRow: hasAgentTeamRow)
         }
     }
 
@@ -229,9 +232,10 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     /// do not accidentally collapse the tray while moving toward buttons or sprites.
     public func expandedHoverRetentionZone(
         hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false,
         padding: Double = 14
     ) -> NotchRect {
-        let base = expandedFrame(hasOverflow: hasOverflow)
+        let base = expandedFrame(hasOverflow: hasOverflow, hasAgentTeamRow: hasAgentTeamRow)
         let pad = max(0, padding)
         return topAnchoredFrame(
             width: base.width + pad * 2.0,

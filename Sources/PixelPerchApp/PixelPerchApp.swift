@@ -197,6 +197,7 @@ final class NotchPerchController {
     private var lastVisualState: NotchVisualState = .collapsed
     private var lastSessionCount: Int = 0
     private var lastHasOverflow: Bool = false
+    private var lastHasAgentTeamRow: Bool = false
     private var cachedMetrics: NotchDisplayMetrics = NotchPerchController.currentDisplayMetrics()
     private var isPointerInProximity: Bool = false
     private var suppressHoverUntilExit: Bool = false
@@ -286,19 +287,26 @@ final class NotchPerchController {
         model: ShelfViewModel,
         visualState: NotchVisualState,
         sessionCount: Int,
-        hasOverflow: Bool
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false
     ) {
         isVisible = visible
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
+        lastHasAgentTeamRow = hasAgentTeamRow
 
         if visible {
             let metrics = Self.currentDisplayMetrics()
             cachedMetrics = metrics
             onMetricsChanged?(metrics)
             let frame = Self.nsRect(
-                from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
+                from: metrics.frame(
+                    for: visualState,
+                    sessionCount: sessionCount,
+                    hasOverflow: hasOverflow,
+                    hasAgentTeamRow: hasAgentTeamRow
+                )
             )
             if panel == nil {
                 let created = NotchPerchPanel(contentRect: frame, hideInFullScreen: hideInFullScreen)
@@ -328,18 +336,25 @@ final class NotchPerchController {
     func updateLayout(
         visualState: NotchVisualState,
         sessionCount: Int,
-        hasOverflow: Bool
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false
     ) {
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
+        lastHasAgentTeamRow = hasAgentTeamRow
         guard isVisible, panel != nil else { return }
 
         let metrics = Self.currentDisplayMetrics()
         cachedMetrics = metrics
         onMetricsChanged?(metrics)
         let targetFrame = Self.nsRect(
-            from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
+            from: metrics.frame(
+                for: visualState,
+                sessionCount: sessionCount,
+                hasOverflow: hasOverflow,
+                hasAgentTeamRow: hasAgentTeamRow
+            )
         )
         applyFrame(targetFrame)
     }
@@ -356,7 +371,12 @@ final class NotchPerchController {
             onHoverStateChanged?(false)
         }
         let targetFrame = Self.nsRect(
-            from: metrics.frame(for: lastVisualState, sessionCount: lastSessionCount, hasOverflow: lastHasOverflow)
+            from: metrics.frame(
+                for: lastVisualState,
+                sessionCount: lastSessionCount,
+                hasOverflow: lastHasOverflow,
+                hasAgentTeamRow: lastHasAgentTeamRow
+            )
         )
         applyFrame(targetFrame)
         panel.orderFrontRegardless()
@@ -406,7 +426,10 @@ final class NotchPerchController {
         let py = Double(point.y)
         if lastVisualState == .expanded {
             return cachedMetrics
-                .expandedHoverRetentionZone(hasOverflow: lastHasOverflow)
+                .expandedHoverRetentionZone(
+                    hasOverflow: lastHasOverflow,
+                    hasAgentTeamRow: lastHasAgentTeamRow
+                )
                 .contains(x: px, y: py)
         }
         return cachedMetrics
@@ -815,7 +838,11 @@ final class ShelfViewModel: ObservableObject {
             syncNotchVisualState()
         }
     }
-    @Published var showingNotchSetup: Bool = false
+    @Published var showingNotchSetup: Bool = false {
+        didSet {
+            syncNotchVisualState()
+        }
+    }
     @Published var hasShownFirstRunWelcome: Bool {
         didSet {
             UserDefaults.standard.set(hasShownFirstRunWelcome, forKey: Self.firstRunWelcomeDefaultsKey)
@@ -851,6 +878,10 @@ final class ShelfViewModel: ObservableObject {
     @Published var hotkeyRegistered: Bool = false
     @Published var jumpBackHotkeyRegistered: Bool = false
     @Published var activeArtPack: LoadedArtPack = ArtPackLoader.builtInPack
+    /// Read-only per-repo agent-team status (ADR-004); empty when no live session sits in a board repo.
+    @Published var agentTeamBadges: [AgentTeamBadge] = []
+    /// Distinct board roots beyond the notch cap, shown as `+N`.
+    @Published var agentTeamDroppedRootCount: Int = 0
 
     private let store = SessionStore()
     private let discovery = SessionDiscovery()
@@ -869,6 +900,9 @@ final class ShelfViewModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var pollCounter: Int = 0
     private var notifiedEscalationKeys: Set<String> = []
+    private let boardAggregator = BoardStatusAggregator()
+    private var agentTeamAlerts = AgentTeamAlertTracker()
+    private var boardRefreshInFlight = false
     nonisolated(unsafe) private var launchObserver: NSObjectProtocol?
     nonisolated(unsafe) private var workspaceActivateObserver: NSObjectProtocol?
 
@@ -882,6 +916,10 @@ final class ShelfViewModel: ObservableObject {
 
     var shouldShowFirstRunWelcome: Bool {
         !hasShownFirstRunWelcome && !previewDemoCrew && snapshot.sessions.isEmpty && !hasAnyConnectedAgent
+    }
+
+    var showsAgentTeamRow: Bool {
+        !agentTeamBadges.isEmpty && !showingNotchSetup
     }
 
     var displayedSnapshot: ShelfSnapshot {
@@ -1041,7 +1079,8 @@ final class ShelfViewModel: ObservableObject {
                 model: self,
                 visualState: state,
                 sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4
+                hasOverflow: activeSnap.sessions.count > 4,
+                hasAgentTeamRow: showsAgentTeamRow
             )
         case .cornerIsland:
             isNotchHovered = false
@@ -1092,7 +1131,8 @@ final class ShelfViewModel: ObservableObject {
             notchController.updateLayout(
                 visualState: nextState,
                 sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4
+                hasOverflow: activeSnap.sessions.count > 4,
+                hasAgentTeamRow: showsAgentTeamRow
             )
         }
     }
@@ -1297,6 +1337,69 @@ final class ShelfViewModel: ObservableObject {
             let since24h = Date().addingTimeInterval(-86400)
             todayInsights = WorkflowInsightsAnalyzer.analyze(events: events, since: since24h, windowDays: 1)
             refreshChangedFiles(for: uniqueDirs)
+            refreshAgentTeamBoards(sessions: next.listOrder)
+        }
+    }
+
+    /// Low-cadence (every 3rd poll), read-only agent-team board aggregation off the main actor.
+    private func refreshAgentTeamBoards(sessions: [SessionSnapshot]) {
+        if previewDemoCrew {
+            let previouslyShowing = showsAgentTeamRow
+            if !agentTeamBadges.isEmpty { agentTeamBadges = [] }
+            if agentTeamDroppedRootCount != 0 { agentTeamDroppedRootCount = 0 }
+            if showsAgentTeamRow != previouslyShowing {
+                syncNotchVisualState()
+            }
+            return
+        }
+        guard !boardRefreshInFlight else { return }
+        let dirs = sessions.compactMap { $0.gitCheckoutRoot ?? $0.workingDirectory }.filter { !$0.isEmpty }
+        boardRefreshInFlight = true
+        let aggregator = boardAggregator
+        Task.detached(priority: .utility) { [aggregator] in
+            let result = await aggregator.refresh(directories: dirs)
+            await MainActor.run { [weak self] in
+                self?.applyAgentTeam(result)
+            }
+        }
+    }
+
+    private func applyAgentTeam(_ result: AgentTeamAggregate) {
+        boardRefreshInFlight = false
+        if previewDemoCrew {
+            let previouslyShowing = showsAgentTeamRow
+            if !agentTeamBadges.isEmpty { agentTeamBadges = [] }
+            if agentTeamDroppedRootCount != 0 { agentTeamDroppedRootCount = 0 }
+            if showsAgentTeamRow != previouslyShowing {
+                syncNotchVisualState()
+            }
+            return
+        }
+        let previouslyShowing = showsAgentTeamRow
+        if agentTeamBadges != result.badges {
+            agentTeamBadges = result.badges
+        }
+        if agentTeamDroppedRootCount != result.droppedRootCount {
+            agentTeamDroppedRootCount = result.droppedRootCount
+        }
+        if showsAgentTeamRow != previouslyShowing {
+            syncNotchVisualState()
+        }
+        // Always advance the tracker so enabling notifications later never fires a backlog.
+        let alerts = agentTeamAlerts.update(with: result.badges)
+        guard notifyOnEscalations else { return }
+        for alert in alerts {
+            let title: String
+            let body: String
+            switch alert.kind {
+            case .escalation:
+                title = "\(alert.project): agent team escalation"
+                body = "\(alert.ticketId) hit the review/QA cycle limit."
+            case .approval:
+                title = "\(alert.project): approval needed"
+                body = "\(alert.ticketId) is paused for human approval."
+            }
+            deliverEscalationNotification(id: alert.key, title: title, body: body)
         }
     }
 
@@ -2059,6 +2162,31 @@ struct NotchPerchView: View {
         .frame(height: notchHeight)
     }
 
+    private var agentTeamRow: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(model.agentTeamBadges.prefix(BoardStatusAggregator.defaultMaxBoards))) { badge in
+                AgentTeamBadgeLabel(
+                    badge: badge,
+                    compact: true,
+                    showStatus: model.agentTeamBadges.count <= 2
+                )
+                    .padding(.horizontal, 6)
+                    .frame(height: 18)
+                    .background(Color.white.opacity(0.09))
+                    .clipShape(Capsule())
+            }
+            if model.agentTeamDroppedRootCount > 0 {
+                Text("+\(model.agentTeamDroppedRootCount)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.6))
+                    .accessibilityLabel("\(model.agentTeamDroppedRootCount) more agent team boards")
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: 18)
+        .padding(.horizontal, 14)
+    }
+
     private func expandedTrayBody(snap: ShelfSnapshot, now: Date) -> some View {
         let allSessions = snap.sessions
         let stageSessions = Array(allSessions.prefix(4))
@@ -2156,6 +2284,11 @@ struct NotchPerchView: View {
                     .padding(.horizontal, 14)
                 }
                 .frame(height: 28)
+            }
+
+            // Read-only agent-team board status (ADR-004); hidden when no board repos are live.
+            if model.showsAgentTeamRow {
+                agentTeamRow
             }
 
             // Inline Setup card, active session detail card, or onboarding card
@@ -2631,6 +2764,55 @@ private enum PopoverTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Read-only agent-team badge (ADR-004): project, active ticket + status, red dot when attention is needed.
+/// `compact` renders the white-on-black notch chip; otherwise a system-styled popover line.
+private struct AgentTeamBadgeLabel: View {
+    let badge: AgentTeamBadge
+    let compact: Bool
+    var showStatus: Bool = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "person.3.sequence")
+                .font(.system(size: compact ? 8.5 : 10))
+                .foregroundStyle(compact ? Color.white.opacity(0.7) : Color.secondary)
+            Text(badge.project)
+                .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                .foregroundStyle(compact ? Color.white : Color.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            if let ticket = badge.activeTicketId {
+                Text(
+                    (!compact || showStatus)
+                        ? [ticket, badge.activeTicketStatus].compactMap { $0 }.joined(separator: " ")
+                        : ticket
+                )
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(compact ? Color.white.opacity(0.6) : Color.secondary)
+                .lineLimit(1)
+            }
+            if badge.needsAttention {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityText(for: badge))
+    }
+
+    static func accessibilityText(for badge: AgentTeamBadge) -> String {
+        var text = "Agent team \(badge.project): \(badge.activeTicketId ?? "no active ticket") \(badge.activeTicketStatus ?? "")"
+            .trimmingCharacters(in: .whitespaces) + "."
+        text += " \(badge.escalationCount) escalation\(badge.escalationCount == 1 ? "" : "s")."
+        if badge.humanApprovalNeeded {
+            text += " Approval needed."
+        }
+        return text
+    }
+}
+
 /// "Pocket Roster" menu bar popover listing sessions with Needs you / alerts pinned first,
 /// elapsed duration badges, changed-file previews, 1-click Copy Handoff, inline task labels,
 /// keyboard navigation (↑↓↩⎋), and an always-accessible "Setup & Flow" tab.
@@ -2710,6 +2892,23 @@ struct SessionPopoverView: View {
                     }
                 }
                 .frame(maxHeight: 340)
+            }
+
+            if activeTab == .sessions && !model.agentTeamBadges.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Agent team")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(model.agentTeamBadges) { badge in
+                        AgentTeamBadgeLabel(badge: badge, compact: false)
+                    }
+                    if model.agentTeamDroppedRootCount > 0 {
+                        Text("+\(model.agentTeamDroppedRootCount) more")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             if let message = model.lastStatusBanner {

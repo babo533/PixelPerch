@@ -119,6 +119,34 @@ Avoid heavy multi-agent ceremony on small fixes. Pick the lightest tier that pro
   must pause the loop, convene `architect` + `pm` for arbitration (or escalate
   to the user with concrete options), rather than letting agents argue forever.
 
+### Handoff Brief Capsule (`brief` & `--add-failed-attempt`)
+
+- Use `team_board.py brief <TKT-ID> [--json] [--max-bytes N]` (default `1500` bytes, min `512`) as the default read-only handoff payload instead of pasting full ticket history.
+- It includes objective, unchecked ACs, linked ADRs, pending gates, freshness (`board.updated_at` + `HEAD` SHA), git repo state (graceful degradation when git is unavailable), last 3 failed attempts, latest review's `BLOCKER`/`MAJOR` findings, and `next_action`.
+- When a fix attempt or verification hits a dead end, `developer`, `qa`, or `coordinator` logs it with `team_board.py ticket update --actor <role> <TKT-ID> --add-failed-attempt "<single-line summary <=280 chars>"`.
+
+### Ratchet Reviews (r2+)
+
+- On revision r2 and later, `code-reviewer` verifies prior `BLOCKER`/`MAJOR` findings first and reviews **only** the incremental diff since the previous reviewed revision (untouched lines are frozen unless a security or data-loss issue is found).
+- Record scope with `review submit --base-revision N --diff-range <ref>..<ref>` and inspect via `review list [--ticket ID] [--json]`.
+
+### Model Routing (`config.routing` & `route`)
+
+- Roles default to `inherit` / `flash` / `pro` tiers (`inherit`, `flash_lite`, `flash`, `pro`) via `DEFAULT_ROUTING` or optional `config.routing` overrides.
+- Inspect with `team_board.py route [ROLE] [--json]`; update with `route --set ROLE=TIER --actor coordinator|user`.
+- `next-step --json` reports `model_tier` alongside unchanged workflow `tier` (`full|trio|solo`).
+
+### Approval Gates (`config.approval_gates` & Human Sign-Off)
+
+- Default `pause` gates (`schema_migration`, `auth_permissions`, `breaking_api`, `push_to_main`, `release_tag`) require explicit human sign-off; `auto` gates (`unit_tests`, `docs`, `chore`) never block.
+- Any writing agent may tag `--add-gate NAME`; **only `user`** may run `--approve-gate NAME` or `--remove-gate NAME`.
+- When `next-step` reports `human_approval_required: true` (`next_role: "user"`), **STOP immediately and ask the human**. Transitioning to `done` is hard-blocked while any pause gate is unapproved — `--force` does **not** bypass pause gates.
+
+### Supporting CLI Tools (`compact_run.py` & `metrics`)
+
+- **`compact_run.py`:** Run noisy build/test commands through `python3 <skill_dir>/scripts/compact_run.py [--max-lines N] [--json] -- <cmd> [args...]` to emit exit code, duration, temp log path, pass/fail counts, and bounded failure excerpts only.
+- **`metrics`:** Run `team_board.py metrics [--json]` for read-only lead time, stage dwell, review first-pass approval rate, QA bounce rate, escalations, and WIP counts.
+
 ## Reference Files
 
 - Full state machine, RBAC matrix, and CLI reference: [references/workflow-protocol.md](./references/workflow-protocol.md)
@@ -136,6 +164,9 @@ Avoid heavy multi-agent ceremony on small fixes. Pick the lightest tier that pro
 - Scripts & tests:
   - [scripts/team_board.py](./scripts/team_board.py)
   - [scripts/test_team_board.py](./scripts/test_team_board.py)
+  - [scripts/compact_run.py](./scripts/compact_run.py)
+  - [scripts/test_compact_run.py](./scripts/test_compact_run.py)
   - [scripts/role_guard_hook.py](./scripts/role_guard_hook.py)
   - [scripts/test_role_guard_hook.py](./scripts/test_role_guard_hook.py)
   - [scripts/orchestrate_workflow.py](./scripts/orchestrate_workflow.py)
+  - [scripts/test_orchestrate_workflow.py](./scripts/test_orchestrate_workflow.py)

@@ -32,8 +32,34 @@
 4. **Dual Quality Gate:** Tickets with `requires_code=true` cannot transition to `done` unless the **current** `code_revision` has BOTH:
    - `code-reviewer` verdict = `approve`
    - `qa` verdict = `pass`
-   Only `coordinator` may override with `--force --reason "..."` when the user explicitly grants a waiver.
+   Only `coordinator` may override review/QA with `--force --reason "..."` when the user explicitly grants a waiver. **`--force` does NOT bypass unapproved pause gates.**
 5. **Cycle-Limit Escalation:** When `review_cycles >= max_cycles` or `qa_cycles >= max_cycles` (default `3`), `escalation_required` flips to `true`. Coordinator pauses retries and runs Architect + PM arbitration or escalates to the user.
+
+### Handoff Brief Capsule & Failed Attempts
+
+- `team_board.py brief <TKT-ID> [--json] [--max-bytes N]` (default `1500` UTF-8 bytes, min `512`) emits a compact, read-only handoff capsule containing: objective, unchecked ACs + linked ADRs + pending gates, freshness (`board.updated_at` + `HEAD` SHA), git repo state (degrades cleanly when git is unavailable), last 3 `failed_attempts`, latest review's `BLOCKER`/`MAJOR` findings, and `next_action`.
+- Markdown uses a deterministic 3-stage UTF-8 byte-cap algorithm (Stage 1 per-field caps -> Stage 2 shortening ladder -> Stage 3 UTF-8-safe hard cut ending with `…\n`). JSON emits full SHAs and exact key order without byte-capping.
+- `ticket update --actor <role> <TKT-ID> --add-failed-attempt "<text>"` is allowed only for `developer`, `qa`, and `coordinator`, normalizes text to a single line, rejects empty or `> 280`-character summaries (exit 2, board unchanged), and appends `{at, actor, revision, summary}` lazily.
+
+### Ratchet Reviews (r2+ incremental reviews)
+
+- For revision r2 and later, the Code Reviewer MUST verify that every prior `BLOCKER`/`MAJOR` finding is resolved and then review ONLY the incremental diff since the previously reviewed revision.
+- Untouched lines are frozen: no new findings on code unchanged since the prior review, UNLESS a security or data-loss issue is found.
+- The verdict records the scope via optional `review submit --base-revision N --diff-range <ref>..<ref>`. Both fields are stored on the `REV-*` record (absent when omitted) and shown by `review list [--ticket ID] [--json]`.
+- `review submit` rejects a `--diff-range` not matching `<ref>..<ref>` or a `--base-revision` not `< code_revision`; `audit` reports an error for any stored review whose `base_revision >= code_revision` or whose `diff_range` is malformed.
+
+### Model Routing
+
+- `config.routing` maps any subset of the 6 agent roles (`coordinator`, `pm`, `architect`, `developer`, `code-reviewer`, `qa`) to `inherit | flash_lite | flash | pro`. Missing or invalid entries fall back to `DEFAULT_ROUTING` (`coordinator/developer/qa=inherit`, `pm=flash`, `architect/code-reviewer=pro`); `audit` flags invalid keys/values.
+- `team_board.py route [ROLE] [--json]` is read-only; `route --set ROLE=TIER --actor coordinator|user` updates `config.routing`.
+- `next-step --json` emits `model_tier` (null for `user`/`none`) without changing workflow `tier` (`full|trio|solo`).
+
+### Approval Gates
+
+- `config.approval_gates` defines `pause` (default: `schema_migration`, `auth_permissions`, `breaking_api`, `push_to_main`, `release_tag`) and `auto` (default: `unit_tests`, `docs`, `chore`). At runtime, `pause ∩ auto = ∅` is enforced fail-closed (`pause` wins; `audit` still flags raw config overlap).
+- Writing agents (`pm`, `architect`, `coordinator`, `developer`, `qa`) may tag `--add-gate NAME`. **Only `user`** may run `--approve-gate NAME` or `--remove-gate NAME` (and `user` cannot pass any non-gate flag to `ticket update`).
+- In `next-step`, decision precedence is `terminal` > `escalation` > `pending_pause_gates` (`human_approval_required: true`, `next_role: "user"`) > existing branches. When `human_approval_required` is true, **STOP and ask the human**.
+- Transitioning to `done` is hard-blocked while any pause gate is unapproved (or if `gates` is malformed/non-list); **`--force` does NOT bypass pause gates**.
 
 ---
 
@@ -64,6 +90,16 @@ $TB init --project "MyProject" --max-cycles 3
 $TB status
 $TB status --json
 $TB audit
+$TB metrics            # read-only lead time, stage dwell, review/QA quality, WIP
+$TB metrics --json
+$TB brief TKT-001      # compact read-only handoff capsule (<=1500 UTF-8 bytes by default)
+$TB brief TKT-001 --json --max-bytes 1500
+$TB next-step TKT-001 --json
+$TB route --json       # effective model tier per role (config.routing or defaults)
+$TB route --set pm=flash_lite --actor coordinator   # coordinator/user only; tiers: inherit|flash_lite|flash|pro
+$TB ticket update --actor architect TKT-001 --add-gate schema_migration   # pause gates need a human
+$TB ticket update --actor user TKT-001 --approve-gate schema_migration    # user only; next_role=user means STOP and ask
+$TB ticket update --actor user TKT-001 --remove-gate schema_migration     # user only; keeps approval audit trail
 
 # Inter-agent request intake (any role -> PM inbox)
 $TB request create --from architect --kind architecture --priority P1 \
@@ -86,12 +122,18 @@ $TB ticket transition --actor architect TKT-001 --to ready --note "Approved per 
 
 # Developer implementation cycle
 $TB ticket transition --actor developer TKT-001 --to in_progress
+$TB ticket update --actor developer TKT-001 --add-failed-attempt "Tried X; failed due to Y"   # <=280 chars; dev/qa/coord
 $TB ticket transition --actor developer TKT-001 --to in_review --note "Implemented + unit tests passing"
 
 # Code Reviewer verdict (recorded by Coordinator since reviewer is read-only)
 $TB review submit --actor code-reviewer --recorded-by coordinator TKT-001 \
   --verdict approve --summary "Clean diff, matches ADR-001, zero blockers." \
   --files-reviewed Sources/Store.swift
+# r2+ ratchet review: only the incremental diff since r1
+$TB review submit --actor code-reviewer --recorded-by coordinator TKT-001 \
+  --verdict approve --summary "Prior MAJOR resolved; incremental diff clean." \
+  --base-revision 1 --diff-range abc1234..def5678
+$TB review list --ticket TKT-001 --json
 
 # QA Engineer verification
 $TB qa submit --actor qa TKT-001 --verdict pass \
@@ -107,6 +149,14 @@ $TB message log --from coordinator --to developer --intent handoff \
   --ticket TKT-001 --summary "TKT-001 ready with ADR-001; begin implementation"
 $TB message list --last 10
 ```
+
+### Compact Command Runner (`compact_run.py`)
+
+```sh
+python3 <skill_dir>/scripts/compact_run.py [--max-lines N] [--json] -- <cmd> [args...]
+```
+
+Captures combined stdout+stderr to a temp log file (`compact_run_*.log` under `${TMPDIR:-/tmp}`), passes through the child's exit code (127 not found, 126 not executable, `128+SIG` killed by signal), and prints duration, log path, and parsed `unittest`/`pytest`/`XCTest`/`swift test` pass/fail counts. On failure prints bounded failure blocks/tracebacks (default 60 lines); on success prints no log body. Clean up old logs with `rm "${TMPDIR:-/tmp}"/compact_run_*.log`.
 
 ---
 
