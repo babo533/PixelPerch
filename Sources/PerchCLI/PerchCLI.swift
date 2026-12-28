@@ -111,6 +111,18 @@ public struct PerchCLI: Sendable {
             return await runHandoff(args: Array(args.dropFirst()))
         case "label":
             return await runLabel(args: Array(args.dropFirst()))
+        case "pin":
+            return await runPin(args: Array(args.dropFirst()), pinned: true)
+        case "unpin":
+            return await runPin(args: Array(args.dropFirst()), pinned: false)
+        case "snooze":
+            return await runSnooze(args: Array(args.dropFirst()))
+        case "settle":
+            return await runSettle(args: Array(args.dropFirst()), settled: true)
+        case "unsettle":
+            return await runSettle(args: Array(args.dropFirst()), settled: false)
+        case "exempt":
+            return await runExempt(args: Array(args.dropFirst()))
         case "hook":
             return await runHook(args: Array(args.dropFirst()), stdinData: stdinData, stdinProvider: stdinProvider)
         case "focus":
@@ -775,6 +787,7 @@ public struct PerchCLI: Sendable {
         streamWriter: (@Sendable (String) -> Void)?
     ) async -> CLIResult {
         var jsonOutput = false
+        var showAll = false
         var watch = false
         var intervalSeconds: Double = 2.0
         var maxIterations: Int?
@@ -785,6 +798,9 @@ public struct PerchCLI: Sendable {
             switch arg {
             case "--json":
                 jsonOutput = true
+                i += 1
+            case "--all":
+                showAll = true
                 i += 1
             case "--watch", "-w":
                 watch = true
@@ -808,10 +824,13 @@ public struct PerchCLI: Sendable {
                 i += 2
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch status [--json] [--watch [seconds]] [--iterations N]
+                Usage: perch status [--all] [--json] [--watch [seconds]] [--iterations N]
 
                 Show the current Pixel Perch shelf snapshot by combining live process discovery
                 with recent privacy-safe hook events, stuck-loop alerts, and checkout collisions.
+
+                Options:
+                  --all   Include collapsed (snoozed and settled) sessions
 
                 """)
             default:
@@ -823,7 +842,7 @@ public struct PerchCLI: Sendable {
             let limit = maxIterations ?? Int.max
             var collected = ""
             for tick in 0..<limit {
-                let single = await renderStatusOnce(jsonOutput: jsonOutput, useColor: useColor)
+                let single = await renderStatusOnce(jsonOutput: jsonOutput, showAll: showAll, useColor: useColor)
                 let frame = (isStdoutTTY && !jsonOutput && tick > 0) ? "\u{001B}[2J\u{001B}[H" + single.stdout : single.stdout
                 if let streamWriter {
                     streamWriter(frame)
@@ -837,11 +856,45 @@ public struct PerchCLI: Sendable {
             return CLIResult(exitCode: 0, stdout: collected)
         }
 
-        return await renderStatusOnce(jsonOutput: jsonOutput, useColor: useColor)
+        return await renderStatusOnce(jsonOutput: jsonOutput, showAll: showAll, useColor: useColor)
+    }
+
+    static func resolveAutoSettleAfterSeconds(environment: [String: String]) -> TimeInterval {
+        if let raw = environment["PIXEL_PERCH_AUTO_SETTLE_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = Double(raw),
+           parsed.isFinite,
+           parsed >= 0 {
+            return parsed
+        }
+        return SessionLifecycleState.defaultAutoSettleAfterSeconds
+    }
+
+    static func parseDurationSeconds(_ raw: String) -> TimeInterval? {
+        let bytes = Array(raw.utf8)
+        guard bytes.count >= 2, let unit = bytes.last else { return nil }
+        let digits = bytes.dropLast()
+        guard digits.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+              let amountStr = String(bytes: digits, encoding: .utf8),
+              let amount = Int64(amountStr),
+              amount > 0 else {
+            return nil
+        }
+        let multiplier: Int64
+        switch unit {
+        case UInt8(ascii: "s"): multiplier = 1
+        case UInt8(ascii: "m"): multiplier = 60
+        case UInt8(ascii: "h"): multiplier = 3600
+        case UInt8(ascii: "d"): multiplier = 86_400
+        default: return nil
+        }
+        let maxSeconds: Int64 = 30 * 86_400
+        guard amount <= maxSeconds / multiplier else { return nil }
+        return TimeInterval(amount * multiplier)
     }
 
     private func buildCurrentSnapshot() async -> ShelfSnapshot {
-        let store = SessionStore()
+        let store = SessionStore(autoSettleAfterSeconds: Self.resolveAutoSettleAfterSeconds(environment: environment))
         _ = await journal.replay(into: store)
         if let discovered = try? discovery.scan() {
             await store.reconcile(discovered: discovered)
@@ -852,10 +905,23 @@ public struct PerchCLI: Sendable {
         for (sessionId, label) in journal.loadSessionLabels() {
             await store.setCustomLabel(sessionId: sessionId, label: label)
         }
-        return await store.snapshot()
+        let diskLifecycles = journal.loadSessionLifecycles()
+        for (sessionId, state) in diskLifecycles {
+            await store.setLifecycle(sessionId: sessionId, state: state)
+        }
+        let snapshot = await store.snapshot()
+        // Persist woke-up lifecycle transitions idempotently (never writes auto-settle).
+        for session in snapshot.sessions {
+            if let diskState = diskLifecycles[session.id], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.id, state: session.lifecycle)
+            } else if let diskState = diskLifecycles[session.launchId], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.launchId, state: session.lifecycle)
+            }
+        }
+        return snapshot
     }
 
-    private func renderStatusOnce(jsonOutput: Bool, useColor: Bool) async -> CLIResult {
+    private func renderStatusOnce(jsonOutput: Bool, showAll: Bool = false, useColor: Bool) async -> CLIResult {
         let snapshot = await buildCurrentSnapshot()
 
         if jsonOutput {
@@ -887,10 +953,22 @@ public struct PerchCLI: Sendable {
         lines.append(style("Pixel Perch — \(snapshot.sessions.count) live session\(snapshot.sessions.count == 1 ? "" : "s")\(alertBadge)", bold: true, color: useColor))
         lines.append("")
 
+        let displayed = showAll ? snapshot.listOrder : snapshot.listOrder.filter { !$0.isCollapsed }
         let now = Date()
         let shortIds = Self.uniqueShortSessionIds(for: snapshot.listOrder)
-        for (idx, s) in snapshot.listOrder.enumerated() {
+        for (idx, s) in displayed.enumerated() {
             let marker = s.needsAttention ? "[!]" : (s.hasUnreadUpdates ? "[•]" : "[ ]")
+            var lifecycleTags = ""
+            if s.lifecycle.pinned {
+                lifecycleTags += " [PIN]"
+            }
+            if showAll {
+                if s.lifecycleBucket == .snoozed {
+                    lifecycleTags += " [SNOOZED]"
+                } else if s.lifecycleBucket == .settled {
+                    lifecycleTags += " [SETTLED]"
+                }
+            }
             let host = s.terminalApp?.displayName ?? "Terminal"
             let tty = s.terminal.map { " · \($0)" } ?? ""
             let branch = s.gitBranch.map { " @\($0)" } ?? ""
@@ -898,11 +976,18 @@ public struct PerchCLI: Sendable {
             let elapsed = s.elapsedDurationString(at: now)
             let shortId = shortIds[s.id] ?? s.id
             let stateText = Self.humanStateLabel(s.state)
-            lines.append("  #\(idx + 1) \(marker) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
+            lines.append("  #\(idx + 1) \(marker)\(lifecycleTags) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
             lines.append("      id=\(shortId) · \(host)\(tty) · \(stateText) (\(elapsed)) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
             if let collision = s.collisionWarning {
                 lines.append("      ⚠ Collision guard: isolate with `\(collision.recommendation)`")
             }
+        }
+
+        if !showAll && snapshot.collapsedCount > 0 {
+            if !displayed.isEmpty {
+                lines.append("")
+            }
+            lines.append("Collapsed: \(snapshot.settledCount) settled, \(snapshot.snoozedCount) snoozed (run `perch status --all` to show)")
         }
 
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
@@ -988,8 +1073,9 @@ public struct PerchCLI: Sendable {
         }
 
         let snapshot = await buildCurrentSnapshot()
-        let attentionCandidates = snapshot.listOrder.filter(\.needsAttention)
-        let unreadReviewCandidates = snapshot.listOrder.filter {
+        let activeOrder = snapshot.listOrder.filter { !$0.isCollapsed }
+        let attentionCandidates = activeOrder.filter(\.needsAttention)
+        let unreadReviewCandidates = activeOrder.filter {
             !$0.needsAttention && $0.state == .readyForReview && $0.hasUnreadUpdates
         }
         let candidates = !attentionCandidates.isEmpty ? attentionCandidates : unreadReviewCandidates
@@ -1645,6 +1731,247 @@ public struct PerchCLI: Sendable {
         return CLIResult(exitCode: 0, stdout: "Cleared label on [\(target.characterId)] \(target.projectName).\n")
     }
 
+    // MARK: - Session lifecycle (pin / unpin / snooze / settle / unsettle / exempt)
+
+    private struct LifecycleResultJSON: Codable, Sendable {
+        let sessionId: String
+        let character: String
+        let projectName: String
+        let lifecycle: SessionLifecycleState
+    }
+
+    private enum LifecycleTargetResolution {
+        case target(SessionSnapshot)
+        case error(CLIResult)
+    }
+
+    private func resolveLifecycleTarget(
+        command: String,
+        selector: String?,
+        in snapshot: ShelfSnapshot
+    ) -> LifecycleTargetResolution {
+        let allSessions = snapshot.listOrder
+        if let selector, !selector.isEmpty {
+            let matches = matchingSessions(for: selector, in: allSessions)
+            guard !matches.isEmpty else {
+                return .error(CLIResult(exitCode: 1, stderr: "perch \(command): no live session matched '\(selector)'.\n"))
+            }
+            guard matches.count == 1 else {
+                return .error(CLIResult(exitCode: 1, stderr: "perch \(command): \(matches.count) live sessions matched '\(selector)'. Pass a specific #index, session ID, or TTY path.\n"))
+            }
+            return .target(matches[0])
+        }
+        if allSessions.count == 1 {
+            return .target(allSessions[0])
+        }
+        if allSessions.isEmpty {
+            return .error(CLIResult(exitCode: 1, stderr: "perch \(command): no live sessions active.\n"))
+        }
+        return .error(CLIResult(exitCode: 2, stderr: "perch \(command): \(allSessions.count) live sessions active. Specify a #index, session ID, TTY, project, branch, label, or character.\n"))
+    }
+
+    private func runPin(args: [String], pinned: Bool) async -> CLIResult {
+        let cmd = pinned ? "pin" : "unpin"
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch \(cmd) [<selector>] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch \(cmd): unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch \(cmd): expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: cmd, selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        var next = target.lifecycle
+        let now = Date()
+        if pinned {
+            next.pinned = true
+            next.snoozedUntil = nil
+            next.settledAt = nil
+        } else {
+            next.pinned = false
+        }
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        let verb = pinned ? "Pinned" : "Unpinned"
+        return CLIResult(exitCode: 0, stdout: "\(verb) [\(target.characterId)] \(target.projectName).\n")
+    }
+
+    private func runSnooze(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch snooze [<selector>] <duration> [--json]\n\nDuration format: positive integer followed by s, m, h, or d (max 30d).\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch snooze: invalid duration or unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+
+        let selector: String?
+        let rawDuration: String
+        if positional.count == 1 {
+            selector = nil
+            rawDuration = positional[0]
+        } else if positional.count == 2 {
+            selector = positional[0]
+            rawDuration = positional[1]
+        } else {
+            return CLIResult(exitCode: 2, stderr: "perch snooze: usage `perch snooze [<selector>] <duration> [--json]`.\n")
+        }
+
+        guard let durationSeconds = Self.parseDurationSeconds(rawDuration) else {
+            return CLIResult(exitCode: 2, stderr: "perch snooze: invalid duration '\(rawDuration)'. Use ^\\d+[smhd]$ (> 0, max 30d).\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: "snooze", selector: selector, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        next.pinned = false
+        next.settledAt = nil
+        next.snoozedUntil = now.addingTimeInterval(durationSeconds)
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        return CLIResult(exitCode: 0, stdout: "Snoozed [\(target.characterId)] \(target.projectName) for \(rawDuration).\n")
+    }
+
+    private func runSettle(args: [String], settled: Bool) async -> CLIResult {
+        let cmd = settled ? "settle" : "unsettle"
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch \(cmd) [<selector>] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch \(cmd): unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch \(cmd): expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: cmd, selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        if settled {
+            next.pinned = false
+            next.snoozedUntil = nil
+            next.settledAt = now
+        } else {
+            next.settledAt = nil
+            next.snoozedUntil = nil
+        }
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        let warningStderr = (settled && target.needsAttention)
+            ? "perch settle: note — [\(target.characterId)] \(target.projectName) needs attention and stays visible until alerts clear.\n"
+            : ""
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n", stderr: warningStderr)
+        }
+        let verb = settled ? "Settled" : "Unsettled"
+        return CLIResult(exitCode: 0, stdout: "\(verb) [\(target.characterId)] \(target.projectName).\n", stderr: warningStderr)
+    }
+
+    private func runExempt(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var turnOff = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "--off": turnOff = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch exempt [<selector>] [--off] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch exempt: unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch exempt: expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: "exempt", selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        next.autoSettleExempt = !turnOff
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        let detail = turnOff ? "no longer exempt from auto-settle" : "exempt from auto-settle"
+        return CLIResult(exitCode: 0, stdout: "[\(target.characterId)] \(target.projectName) is \(detail).\n")
+    }
+
     // MARK: - Formatting & Copy
 
     private func helpText() -> String {
@@ -1655,9 +1982,15 @@ public struct PerchCLI: Sendable {
 
         Commands:
           discover    Scan live Claude Code, Codex CLI, and Antigravity sessions
-          status      Show active sessions, timers, pending approvals, loop alerts, and collisions
-          next        Jump directly to the highest-priority session needing you
+          status      Show active sessions, timers, pending approvals, loop alerts, and collisions (--all)
+          next        Jump directly to the highest-priority non-collapsed session needing you
           label       Pin or clear a local task note (max 60 chars) on a live session
+          pin         Pin a session above normal active work
+          unpin       Remove pin from a session
+          snooze      Temporarily collapse a session (e.g. `perch snooze 30m`, max 30d)
+          settle      Collapse a finished session without closing it
+          unsettle    Resurface a settled or snoozed session immediately
+          exempt      Exempt a session from auto-settle (--off to re-enable)
           insights    Analyze local approval wait times, thrash loops, and verification rates
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)

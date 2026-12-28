@@ -39,11 +39,14 @@ public actor SessionStore {
         var revision: UInt64
         var lastSeenRevision: UInt64
         var customLabel: String?
+        var lifecycle: SessionLifecycleState
+        var lastSubstantiveActivityAt: Date?
         var stateEnteredAt: Date
         var lastUpdatedAt: Date
     }
 
     private var sessionsById: [String: MutableSession] = [:]
+    private var pendingLifecycles: [String: SessionLifecycleState] = [:]
     private var closedLaunchIds: Set<String> = []
     private var closedProcesses: Set<SessionCandidate.ProcessIdentity> = []
     private var seenEventKeys: Set<String> = []
@@ -52,21 +55,35 @@ public actor SessionStore {
     private let maxMilestonesPerSession: Int
     private let maxDedupHistory: Int
     private let characterRoster: [String]
+    private var autoSettleAfterSeconds: TimeInterval
 
     public init(
         characterRoster: [String] = SessionStore.defaultCharacterRoster,
         maxMilestonesPerSession: Int = 12,
-        maxDedupHistory: Int = 4096
+        maxDedupHistory: Int = 4096,
+        autoSettleAfterSeconds: TimeInterval = SessionLifecycleState.defaultAutoSettleAfterSeconds
     ) {
         self.characterRoster = characterRoster.isEmpty ? Self.defaultCharacterRoster : characterRoster
         self.maxMilestonesPerSession = max(1, maxMilestonesPerSession)
         self.maxDedupHistory = max(64, maxDedupHistory)
+        self.autoSettleAfterSeconds = autoSettleAfterSeconds.isFinite
+            ? max(0, autoSettleAfterSeconds)
+            : SessionLifecycleState.defaultAutoSettleAfterSeconds
     }
 
     /// Applies an incoming hook/adapter event. Returns `true` if the event mutated state,
     /// or `false` if it was deduplicated, unsupported, or a late event from a closed launch.
     @discardableResult
     public func apply(_ event: SessionEvent) -> Bool {
+        applyEvent(event, isReplay: false)
+    }
+
+    @discardableResult
+    func applyReplay(_ event: SessionEvent) -> Bool {
+        applyEvent(event, isReplay: true)
+    }
+
+    private func applyEvent(_ event: SessionEvent, isReplay: Bool) -> Bool {
         guard event.schemaVersion == SessionEvent.currentSchemaVersion else {
             return false
         }
@@ -365,6 +382,21 @@ public actor SessionStore {
             break
         }
 
+        if event.kind != .sessionEnded && event.kind != .connectionLost {
+            session.lastSubstantiveActivityAt = max(
+                session.lastSubstantiveActivityAt ?? event.timestamp,
+                event.timestamp
+            )
+            let wakeResult = SessionLifecyclePolicy.wakingIfNeeded(
+                lifecycle: session.lifecycle,
+                lastSubstantiveActivityAt: session.lastSubstantiveActivityAt
+            )
+            session.lifecycle = wakeResult.state
+            if !isReplay && session.lifecycle.snoozedUntil != nil && session.lifecycle.updatedAt == nil {
+                session.lifecycle.snoozedUntil = nil
+            }
+        }
+
         let newEffectiveState = effectiveState(for: session)
         if newEffectiveState != previousEffectiveState || (wasDiscoveredOnly && session.connectionState == .connected) {
             session.stateEnteredAt = event.timestamp
@@ -474,6 +506,8 @@ public actor SessionStore {
                 revision: 1,
                 lastSeenRevision: 1,
                 customLabel: nil,
+                lifecycle: pendingLifecycles.removeValue(forKey: launchKey) ?? .default,
+                lastSubstantiveActivityAt: nil,
                 stateEnteredAt: now,
                 lastUpdatedAt: now
             )
@@ -519,37 +553,121 @@ public actor SessionStore {
         }
     }
 
+    /// Sets lifecycle state for a session (resolving by `id`, `launchId`, or `sessionId`).
+    /// Applies `SessionLifecyclePolicy.wakingIfNeeded` so replay ordering stays commutative.
+    public func setLifecycle(sessionId: String, state: SessionLifecycleState) {
+        if var session = sessionsById[sessionId] {
+            session.lifecycle = SessionLifecyclePolicy.wakingIfNeeded(
+                lifecycle: state,
+                lastSubstantiveActivityAt: session.lastSubstantiveActivityAt
+            ).state
+            sessionsById[sessionId] = session
+            return
+        }
+        if let key = sessionsById.first(where: { $0.value.launchId == sessionId || $0.value.sessionId == sessionId })?.key,
+           var session = sessionsById[key] {
+            session.lifecycle = SessionLifecyclePolicy.wakingIfNeeded(
+                lifecycle: state,
+                lastSubstantiveActivityAt: session.lastSubstantiveActivityAt
+            ).state
+            sessionsById[key] = session
+            return
+        }
+        if state.isDefault {
+            pendingLifecycles.removeValue(forKey: sessionId)
+        } else {
+            pendingLifecycles[sessionId] = state
+        }
+    }
+
+    /// Configures the auto-settle inactivity window (seconds, clamped `>= 0`; `0` disables auto-settle).
+    public func setAutoSettleAfterSeconds(_ seconds: TimeInterval) {
+        autoSettleAfterSeconds = seconds.isFinite ? max(0, seconds) : SessionLifecycleState.defaultAutoSettleAfterSeconds
+    }
+
+    /// Returns the stored lifecycle state for `sessionId`, or `.default` if unknown.
+    public func lifecycleState(for sessionId: String) -> SessionLifecycleState {
+        if let session = sessionsById[sessionId] {
+            return session.lifecycle
+        }
+        if let session = sessionsById.first(where: { $0.value.launchId == sessionId || $0.value.sessionId == sessionId })?.value {
+            return session.lifecycle
+        }
+        return pendingLifecycles[sessionId] ?? .default
+    }
+
     /// Produces an immutable snapshot for the shelf UI, CLI, or status readers,
-    /// including cross-agent checkout collision detection and stuck-loop escalation.
+    /// including cross-agent checkout collision detection, stuck-loop escalation,
+    /// pure read-only auto-settle classification, and deterministic 5-bucket ordering.
     public func snapshot(at now: Date = Date()) -> ShelfSnapshot {
         let collisionsBySession = detectCheckoutCollisions()
 
         let snapshots = sessionsById.values.map { session in
-            makeSnapshot(session, collisionWarning: collisionsBySession[session.id])
+            makeSnapshot(
+                session,
+                collisionWarning: collisionsBySession[session.id],
+                inactivityThreshold: autoSettleAfterSeconds,
+                now: now
+            )
         }
         let slotOrdered = snapshots.sorted { $0.characterSlot < $1.characterSlot }
         let priorityOrdered = snapshots.sorted { lhs, rhs in
-            let lTier = Self.attentionTier(for: lhs)
-            let rTier = Self.attentionTier(for: rhs)
-            if lTier != rTier {
-                return lTier > rTier
+            if lhs.lifecycleBucket.sortRank != rhs.lifecycleBucket.sortRank {
+                return lhs.lifecycleBucket.sortRank > rhs.lifecycleBucket.sortRank
             }
-            if lhs.pendingRequests.count != rhs.pendingRequests.count {
-                return lhs.pendingRequests.count > rhs.pendingRequests.count
+            switch lhs.lifecycleBucket {
+            case .needsAttention:
+                let lTier = Self.attentionTier(for: lhs)
+                let rTier = Self.attentionTier(for: rhs)
+                if lTier != rTier {
+                    return lTier > rTier
+                }
+                if lhs.pendingRequests.count != rhs.pendingRequests.count {
+                    return lhs.pendingRequests.count > rhs.pendingRequests.count
+                }
+                if lhs.lifecycle.pinned != rhs.lifecycle.pinned {
+                    return lhs.lifecycle.pinned && !rhs.lifecycle.pinned
+                }
+                if lhs.hasUnreadUpdates != rhs.hasUnreadUpdates {
+                    return lhs.hasUnreadUpdates && !rhs.hasUnreadUpdates
+                }
+                if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
+                    return lhs.lastUpdatedAt > rhs.lastUpdatedAt
+                }
+                return lhs.characterSlot < rhs.characterSlot
+            case .pinned, .active:
+                if lhs.hasUnreadUpdates != rhs.hasUnreadUpdates {
+                    return lhs.hasUnreadUpdates && !rhs.hasUnreadUpdates
+                }
+                if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
+                    return lhs.lastUpdatedAt > rhs.lastUpdatedAt
+                }
+                return lhs.characterSlot < rhs.characterSlot
+            case .snoozed:
+                let lUntil = lhs.lifecycle.snoozedUntil ?? .distantFuture
+                let rUntil = rhs.lifecycle.snoozedUntil ?? .distantFuture
+                if lUntil != rUntil {
+                    return lUntil < rUntil
+                }
+                if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
+                    return lhs.lastUpdatedAt > rhs.lastUpdatedAt
+                }
+                return lhs.characterSlot < rhs.characterSlot
+            case .settled:
+                if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
+                    return lhs.lastUpdatedAt > rhs.lastUpdatedAt
+                }
+                return lhs.characterSlot < rhs.characterSlot
             }
-            if lhs.hasUnreadUpdates != rhs.hasUnreadUpdates {
-                return lhs.hasUnreadUpdates && !rhs.hasUnreadUpdates
-            }
-            if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
-                return lhs.lastUpdatedAt > rhs.lastUpdatedAt
-            }
-            return lhs.characterSlot < rhs.characterSlot
         }
 
         let pendingCount = snapshots.reduce(0) { $0 + $1.pendingRequests.count }
         let unreadCount = snapshots.filter(\.hasUnreadUpdates).count
         let loopAlertCount = snapshots.filter { $0.loopAlert != nil }.count
         let collisionCount = snapshots.filter { $0.collisionWarning != nil }.count
+        let pinnedCount = snapshots.filter { $0.lifecycleBucket == .pinned }.count
+        let snoozedCount = snapshots.filter { $0.lifecycleBucket == .snoozed }.count
+        let settledCount = snapshots.filter { $0.lifecycleBucket == .settled }.count
 
         return ShelfSnapshot(
             generatedAt: now,
@@ -558,7 +676,10 @@ public actor SessionStore {
             pendingApprovalCount: pendingCount,
             unreadCount: unreadCount,
             loopAlertCount: loopAlertCount,
-            collisionCount: collisionCount
+            collisionCount: collisionCount,
+            pinnedCount: pinnedCount,
+            snoozedCount: snoozedCount,
+            settledCount: settledCount
         )
     }
 
@@ -710,6 +831,10 @@ public actor SessionStore {
             revision: 0,
             lastSeenRevision: 0,
             customLabel: nil,
+            lifecycle: pendingLifecycles.removeValue(forKey: key)
+                ?? pendingLifecycles.removeValue(forKey: event.sessionId)
+                ?? .default,
+            lastSubstantiveActivityAt: nil,
             stateEnteredAt: event.timestamp,
             lastUpdatedAt: event.timestamp
         )
@@ -727,7 +852,12 @@ public actor SessionStore {
         return session.activityState
     }
 
-    private func makeSnapshot(_ session: MutableSession, collisionWarning: CollisionWarning?) -> SessionSnapshot {
+    private func makeSnapshot(
+        _ session: MutableSession,
+        collisionWarning: CollisionWarning?,
+        inactivityThreshold: TimeInterval,
+        now: Date
+    ) -> SessionSnapshot {
         let effectiveState = effectiveState(for: session)
 
         let loopAlert: LoopAlert?
@@ -780,7 +910,7 @@ public actor SessionStore {
 
         let maxConsecutiveFailures = max(session.consecutiveTestFailures, session.consecutiveBuildFailures)
 
-        return SessionSnapshot(
+        let base = SessionSnapshot(
             id: session.id,
             characterSlot: session.characterSlot,
             characterId: session.characterId,
@@ -811,7 +941,51 @@ public actor SessionStore {
             collisionWarning: collisionWarning,
             customLabel: session.customLabel,
             stateEnteredAt: session.stateEnteredAt,
-            lastUpdatedAt: session.lastUpdatedAt
+            lastUpdatedAt: session.lastUpdatedAt,
+            lifecycle: session.lifecycle,
+            lifecycleBucket: .active
+        )
+        let bucket = SessionLifecyclePolicy.classify(
+            snapshot: base,
+            lifecycle: session.lifecycle,
+            inactivityThreshold: inactivityThreshold,
+            now: now
+        )
+        guard bucket != .active else { return base }
+        return SessionSnapshot(
+            id: base.id,
+            characterSlot: base.characterSlot,
+            characterId: base.characterId,
+            provider: base.provider,
+            sessionId: base.sessionId,
+            launchId: base.launchId,
+            projectName: base.projectName,
+            workingDirectory: base.workingDirectory,
+            gitBranch: base.gitBranch,
+            gitCheckoutRoot: base.gitCheckoutRoot,
+            terminal: base.terminal,
+            terminalApp: base.terminalApp,
+            process: base.process,
+            connectionState: base.connectionState,
+            state: base.state,
+            animationState: base.animationState,
+            activityLabel: base.activityLabel,
+            digestSummary: base.digestSummary,
+            pendingRequests: base.pendingRequests,
+            activeSubagentCount: base.activeSubagentCount,
+            milestones: base.milestones,
+            revision: base.revision,
+            lastSeenRevision: base.lastSeenRevision,
+            focusAvailable: base.focusAvailable,
+            consecutiveFailureCount: base.consecutiveFailureCount,
+            loopAlert: base.loopAlert,
+            hasUnverifiedEdits: base.hasUnverifiedEdits,
+            collisionWarning: base.collisionWarning,
+            customLabel: base.customLabel,
+            stateEnteredAt: base.stateEnteredAt,
+            lastUpdatedAt: base.lastUpdatedAt,
+            lifecycle: base.lifecycle,
+            lifecycleBucket: bucket
         )
     }
 

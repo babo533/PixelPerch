@@ -14,6 +14,7 @@ public struct LocalEventJournal: Sendable {
     public let eventsFileURL: URL
     public let focusCursorsFileURL: URL
     public let sessionLabelsFileURL: URL
+    public let sessionLifecycleFileURL: URL
     public let maxStoredEvents: Int
 
     public init(
@@ -26,6 +27,7 @@ public struct LocalEventJournal: Sendable {
         self.eventsFileURL = dir.appendingPathComponent("events.jsonl")
         self.focusCursorsFileURL = dir.appendingPathComponent("focus-cursors.json")
         self.sessionLabelsFileURL = dir.appendingPathComponent("session-labels.json")
+        self.sessionLifecycleFileURL = dir.appendingPathComponent("session-lifecycle.json")
         self.maxStoredEvents = max(100, maxStoredEvents)
     }
 
@@ -54,14 +56,40 @@ public struct LocalEventJournal: Sendable {
         #endif
     }
 
+    private final class ISO8601Codec: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return f
+        }()
+        private let basic: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+
+        func string(from date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.string(from: date)
+        }
+
+        func date(from string: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.date(from: string) ?? basic.date(from: string)
+        }
+    }
+
+    private static let iso8601 = ISO8601Codec()
+
     private static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .custom { date, enc in
             var container = enc.singleValueContainer()
-            let fmt = ISO8601DateFormatter()
-            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            try container.encode(fmt.string(from: date))
+            try container.encode(Self.iso8601.string(from: date))
         }
         return encoder
     }
@@ -71,12 +99,7 @@ public struct LocalEventJournal: Sendable {
         decoder.dateDecodingStrategy = .custom { dec in
             let container = try dec.singleValueContainer()
             let str = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = fractional.date(from: str) { return d }
-            let basic = ISO8601DateFormatter()
-            basic.formatOptions = [.withInternetDateTime]
-            if let d = basic.date(from: str) { return d }
+            if let d = Self.iso8601.date(from: str) { return d }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO8601 date: \(str)")
         }
         return decoder
@@ -144,7 +167,7 @@ public struct LocalEventJournal: Sendable {
         let events = loadEvents()
         var applied = 0
         for event in events {
-            if await store.apply(event) {
+            if await store.applyReplay(event) {
                 applied += 1
             }
         }
@@ -200,6 +223,44 @@ public struct LocalEventJournal: Sendable {
         return decoded
     }
 
+    /// Persists inbox lifecycle state for a session (mode `0600`, fractional ISO-8601 dates).
+    /// Default entries are removed from disk. Bounded at 256 entries, evicting oldest non-pinned
+    /// entries first before ever evicting pinned sessions.
+    public func recordSessionLifecycle(sessionId: String, state: SessionLifecycleState) {
+        var map = loadSessionLifecycles()
+        if state.isDefault {
+            guard map.removeValue(forKey: sessionId) != nil else { return }
+        } else {
+            map[sessionId] = state
+        }
+        if map.count > 256 {
+            let ranked = map.sorted { lhs, rhs in
+                if lhs.value.pinned != rhs.value.pinned {
+                    return !lhs.value.pinned && rhs.value.pinned
+                }
+                let lDate = lhs.value.updatedAt ?? lhs.value.settledAt ?? lhs.value.snoozedUntil ?? .distantPast
+                let rDate = rhs.value.updatedAt ?? rhs.value.settledAt ?? rhs.value.snoozedUntil ?? .distantPast
+                if lDate != rDate {
+                    return lDate < rDate
+                }
+                return lhs.key < rhs.key
+            }
+            for (key, _) in ranked.prefix(map.count - 256) {
+                map.removeValue(forKey: key)
+            }
+        }
+        guard let data = try? Self.makeEncoder().encode(map) else { return }
+        try? atomicWritePrivate(data, to: sessionLifecycleFileURL, tempPrefix: "session-lifecycle")
+    }
+
+    /// Loads persisted session lifecycle metadata, returning `[:]` on missing or corrupt files.
+    public func loadSessionLifecycles() -> [String: SessionLifecycleState] {
+        guard let data = try? Data(contentsOf: sessionLifecycleFileURL),
+              let decoded = try? Self.makeDecoder().decode([String: SessionLifecycleState].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
     /// Compacts the journal atomically to at most `maxStoredEvents` entries.
     public func compact() throws {
         let events = loadEvents()
@@ -221,6 +282,9 @@ public struct LocalEventJournal: Sendable {
         }
         if FileManager.default.fileExists(atPath: sessionLabelsFileURL.path) {
             try FileManager.default.removeItem(at: sessionLabelsFileURL)
+        }
+        if FileManager.default.fileExists(atPath: sessionLifecycleFileURL.path) {
+            try FileManager.default.removeItem(at: sessionLifecycleFileURL)
         }
     }
 

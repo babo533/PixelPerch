@@ -249,7 +249,7 @@ private struct MockFocusAdapter: FocusAdapter {
     defer { try? FileManager.default.removeItem(at: tempHome) }
     try FileManager.default.createDirectory(at: tempHome.appendingPathComponent(".claude", isDirectory: true), withIntermediateDirectories: true)
     let dataDir = tempHome.appendingPathComponent("data", isDirectory: true)
-    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1", "PIXEL_PERCH_AUTO_SETTLE_SECONDS": "0"]
     let journal = LocalEventJournal(directoryURL: dataDir)
 
     let proc1 = LocalProcess(
@@ -420,7 +420,7 @@ private struct MockFocusAdapter: FocusAdapter {
     // Existing Codex notify conflict -> `perch doctor` must recommend `perch connect codex --chain`
     try Data("model = \"o3\"\nnotify = [\"/usr/bin/true\"]\n".utf8).write(to: codexDir.appendingPathComponent("config.toml"))
 
-    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1"]
+    let env = ["HOME": tempHome.path, "PIXEL_PERCH_DATA_DIR": dataDir.path, "NO_COLOR": "1", "PIXEL_PERCH_AUTO_SETTLE_SECONDS": "0"]
     let journal = LocalEventJournal(directoryURL: dataDir)
     let coordinator = FocusCoordinator(discovery: nil, adapters: [MockFocusAdapter()])
     let cli = PerchCLI(

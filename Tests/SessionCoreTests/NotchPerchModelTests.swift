@@ -454,3 +454,46 @@ private func makeShelf(
     #expect(retention.contains(x: expanded.midX, y: expanded.minY - 30) == false)
 }
 
+@Test func notchMetricsExpandedHeightAndRetentionIncludeAgentTeamRow() {
+    let mbp = NotchDisplayMetrics(
+        screenFrame: NotchRect(x: 0, y: 0, width: 1512, height: 982),
+        visibleFrame: NotchRect(x: 0, y: 0, width: 1512, height: 945),
+        auxTopLeft: NotchRect(x: 0, y: 945, width: 650, height: 37),
+        auxTopRight: NotchRect(x: 862, y: 945, width: 650, height: 37)
+    )
+
+    #expect(NotchDisplayMetrics.expandedAgentTeamExtraHeight == 26)
+
+    let base = mbp.expandedFrame(hasOverflow: false)
+    #expect(base == mbp.expandedFrame(hasOverflow: false, hasAgentTeamRow: false))
+
+    let withRow = mbp.expandedFrame(hasOverflow: false, hasAgentTeamRow: true)
+    #expect(withRow.width == 408)
+    #expect(withRow.height == 341) // 37 + 278 + 26
+    #expect(withRow.maxY == 982)
+    #expect(withRow.y == 641)
+    #expect(withRow.midX == 756)
+
+    let withOverflowAndRow = mbp.expandedFrame(hasOverflow: true, hasAgentTeamRow: true)
+    #expect(withOverflowAndRow.width == 408)
+    #expect(withOverflowAndRow.height == 387) // 37 + 278 + 46 + 26
+    #expect(withOverflowAndRow.maxY == 982)
+    #expect(withOverflowAndRow.y == 595)
+
+    #expect(mbp.frame(for: .expanded, sessionCount: 2, hasOverflow: false, hasAgentTeamRow: true) == withRow)
+    #expect(mbp.frame(for: .expanded, sessionCount: 5, hasOverflow: true, hasAgentTeamRow: true) == withOverflowAndRow)
+    #expect(mbp.frame(for: .collapsed, sessionCount: 2, hasOverflow: false, hasAgentTeamRow: true) == mbp.collapsedFrame(sessionCount: 2))
+    #expect(mbp.frame(for: .peeking, sessionCount: 2, hasOverflow: false, hasAgentTeamRow: true) == mbp.peekingFrame())
+
+    let retentionWithRow = mbp.expandedHoverRetentionZone(hasOverflow: false, hasAgentTeamRow: true)
+    #expect(retentionWithRow.width == withRow.width + 28)
+    #expect(retentionWithRow.height == withRow.height + 14)
+    #expect(retentionWithRow.contains(x: withRow.midX, y: withRow.minY - 8) == true)
+    #expect(retentionWithRow.contains(x: withRow.midX, y: withRow.minY - 30) == false)
+
+    let retentionWithOverflowAndRow = mbp.expandedHoverRetentionZone(hasOverflow: true, hasAgentTeamRow: true)
+    #expect(retentionWithOverflowAndRow.width == withOverflowAndRow.width + 28)
+    #expect(retentionWithOverflowAndRow.height == withOverflowAndRow.height + 14)
+    #expect(retentionWithOverflowAndRow.contains(x: withOverflowAndRow.midX, y: withOverflowAndRow.minY - 8) == true)
+    #expect(retentionWithOverflowAndRow.contains(x: withOverflowAndRow.midX, y: withOverflowAndRow.minY - 30) == false)
+}

@@ -6,10 +6,28 @@ import Darwin
 import Glibc
 #endif
 
+/// Gate classification policy mirrored from `team_board.py effective_approval_gates`
+/// (ADR-003 §2.2). Default lists are duplicated from Python; any change must update both.
+/// Fail-closed: any gate not in `auto` is treated as a pause gate.
+public struct ApprovalGatePolicy: Sendable, Equatable {
+    public static let defaultPause: [String] = ["schema_migration", "auth_permissions", "breaking_api", "push_to_main", "release_tag"]
+    public static let defaultAuto: [String] = ["unit_tests", "docs", "chore"]
+    public static let `default` = ApprovalGatePolicy(pause: defaultPause, auto: defaultAuto)
+
+    public let pause: [String]
+    public let auto: [String]
+
+    public init(pause: [String], auto: [String]) {
+        self.pause = pause
+        self.auto = auto
+    }
+}
+
 /// Snapshot of an `.agent-team/board.json` file containing only allowlisted,
 /// non-sensitive workflow metadata. Never decodes descriptions, acceptance
 /// criteria, history notes, review findings, QA summaries, messages, specs,
-/// prompts, or transcripts.
+/// prompts, transcripts, `failed_attempts`, `config.routing`, or
+/// `gate_approvals[].at`. Of gate data only gate names and approval actors are read.
 public struct BoardStatusSnapshot: Sendable, Equatable {
     public struct TicketSummary: Sendable, Equatable, Identifiable {
         public let id: String
@@ -24,6 +42,10 @@ public struct BoardStatusSnapshot: Sendable, Equatable {
         public let qaCycles: Int
         public let updatedAt: String
         public let title: String?
+        /// Sanitized gate names (<= 40 chars each, max 32).
+        public let gates: [String]
+        /// Gate names approved by actor `user` (max 32).
+        public let userApprovedGates: [String]
 
         public init(
             id: String,
@@ -37,7 +59,9 @@ public struct BoardStatusSnapshot: Sendable, Equatable {
             reviewCycles: Int = 0,
             qaCycles: Int = 0,
             updatedAt: String = "",
-            title: String? = nil
+            title: String? = nil,
+            gates: [String] = [],
+            userApprovedGates: [String] = []
         ) {
             self.id = id
             self.status = status
@@ -51,6 +75,18 @@ public struct BoardStatusSnapshot: Sendable, Equatable {
             self.qaCycles = qaCycles
             self.updatedAt = updatedAt
             self.title = title
+            self.gates = gates
+            self.userApprovedGates = userApprovedGates
+        }
+
+        /// Gates that still require human approval. Fail-closed: anything not in
+        /// `policy.auto` and not approved by `user` is pending (mirrors ADR-003).
+        public func pendingPauseGates(policy: ApprovalGatePolicy) -> [String] {
+            gates.filter { !policy.auto.contains($0) && !userApprovedGates.contains($0) }
+        }
+
+        public func humanApprovalNeeded(policy: ApprovalGatePolicy) -> Bool {
+            !pendingPauseGates(policy: policy).isEmpty
         }
     }
 
@@ -59,6 +95,7 @@ public struct BoardStatusSnapshot: Sendable, Equatable {
     public let updatedAt: String
     public let maxCycles: Int
     public let tickets: [TicketSummary]
+    public let approvalGates: ApprovalGatePolicy
 
     public var activeTickets: [TicketSummary] {
         tickets.filter { $0.status != "done" && $0.status != "wont_fix" }
@@ -68,18 +105,27 @@ public struct BoardStatusSnapshot: Sendable, Equatable {
         activeTickets.filter(\.escalationRequired).count
     }
 
+    /// Active tickets with pending pause gates, in board order.
+    public var humanApprovalTicketIds: [String] {
+        activeTickets.filter { $0.humanApprovalNeeded(policy: approvalGates) }.map(\.id)
+    }
+
+    public var humanApprovalNeeded: Bool { !humanApprovalTicketIds.isEmpty }
+
     public init(
         schemaVersion: String,
         project: String,
         updatedAt: String,
         maxCycles: Int,
-        tickets: [TicketSummary]
+        tickets: [TicketSummary],
+        approvalGates: ApprovalGatePolicy = .default
     ) {
         self.schemaVersion = schemaVersion
         self.project = project
         self.updatedAt = updatedAt
         self.maxCycles = maxCycles
         self.tickets = tickets
+        self.approvalGates = approvalGates
     }
 }
 
@@ -279,9 +325,96 @@ public actor BoardStatusReader {
 
     private struct RawConfig: Decodable {
         let maxCycles: Int?
+        let approvalGates: RawApprovalGates?
 
         enum CodingKeys: String, CodingKey {
             case maxCycles = "max_cycles"
+            case approvalGates = "approval_gates"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            maxCycles = try c.decodeIfPresent(Int.self, forKey: .maxCycles)
+            // Lenient: a wrong-typed approval_gates section falls back to defaults.
+            approvalGates = (try? c.decodeIfPresent(RawApprovalGates.self, forKey: .approvalGates)) ?? nil
+        }
+    }
+
+    /// `config.approval_gates`; each key falls back to its default independently when
+    /// missing or wrong-typed (mirrors Python `effective_approval_gates`).
+    private struct RawApprovalGates: Decodable {
+        let pause: [String]?
+        let auto: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case pause, auto
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            pause = (try? c.decodeIfPresent([String].self, forKey: .pause)) ?? nil
+            auto = (try? c.decodeIfPresent([String].self, forKey: .auto)) ?? nil
+        }
+
+        var policy: ApprovalGatePolicy {
+            let resolvedPause: [String]
+            if let pause, pause.allSatisfy(BoardStatusReader.isValidGateName) {
+                resolvedPause = pause
+            } else {
+                resolvedPause = ApprovalGatePolicy.defaultPause
+            }
+
+            let resolvedAuto: [String]
+            if let auto, auto.allSatisfy(BoardStatusReader.isValidGateName) {
+                resolvedAuto = auto
+            } else {
+                resolvedAuto = ApprovalGatePolicy.defaultAuto
+            }
+
+            // Fail closed on pause/auto overlap: any gate listed in both stays a pause gate.
+            let pauseSet = Set(resolvedPause)
+            let safeAuto = resolvedAuto.filter { !pauseSet.contains($0) }
+            return ApprovalGatePolicy(pause: resolvedPause, auto: safeAuto)
+        }
+    }
+
+    /// Decodes only `gate` and `actor` of a `gate_approvals[]` entry; never `at`.
+    private struct LossyApproval: Decodable {
+        let gate: String?
+        let actor: String?
+
+        enum CodingKeys: String, CodingKey {
+            case gate, actor
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            gate = (try? c.decodeIfPresent(String.self, forKey: .gate)) ?? nil
+            actor = (try? c.decodeIfPresent(String.self, forKey: .actor)) ?? nil
+        }
+    }
+
+    /// Placeholder used to advance an unkeyed container past an undecodable element.
+    private struct EmptyDecodable: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
+    /// Array wrapper that drops elements which fail to decode instead of failing the whole array.
+    private struct LossyArray<T: Decodable>: Decodable {
+        let elements: [T]
+
+        init(from decoder: Decoder) throws {
+            var container = try decoder.unkeyedContainer()
+            var result: [T] = []
+            while !container.isAtEnd {
+                if let value = try? container.decode(T.self) {
+                    result.append(value)
+                } else {
+                    // Advance past the failed element; bail out if even that fails.
+                    guard (try? container.decode(EmptyDecodable.self)) != nil else { break }
+                }
+            }
+            elements = result
         }
     }
 
@@ -298,16 +431,69 @@ public actor BoardStatusReader {
         let qaCycles: Int?
         let updatedAt: String?
         let title: String?
+        let gates: [String]
+        let gateApprovals: [LossyApproval]
 
         enum CodingKeys: String, CodingKey {
-            case id, status, priority, type, owner, title
+            case id, status, priority, type, owner, title, gates
             case escalationRequired = "escalation_required"
             case blockedBy = "blocked_by"
             case codeRevision = "code_revision"
             case reviewCycles = "review_cycles"
             case qaCycles = "qa_cycles"
             case updatedAt = "updated_at"
+            case gateApprovals = "gate_approvals"
         }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            // Pre-1.1 fields keep their existing (strict) semantics.
+            id = try c.decode(String.self, forKey: .id)
+            status = try c.decode(String.self, forKey: .status)
+            priority = try c.decode(String.self, forKey: .priority)
+            type = try c.decode(String.self, forKey: .type)
+            owner = try c.decodeIfPresent(String.self, forKey: .owner)
+            escalationRequired = try c.decodeIfPresent(Bool.self, forKey: .escalationRequired)
+            blockedBy = try c.decodeIfPresent([String].self, forKey: .blockedBy)
+            codeRevision = try c.decodeIfPresent(Int.self, forKey: .codeRevision)
+            reviewCycles = try c.decodeIfPresent(Int.self, forKey: .reviewCycles)
+            qaCycles = try c.decodeIfPresent(Int.self, forKey: .qaCycles)
+            updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+            title = try c.decodeIfPresent(String.self, forKey: .title)
+            // Schema 1.1 fields are lenient: wrong types yield [] rather than .malformed.
+            gates = (try? c.decodeIfPresent([String].self, forKey: .gates)) ?? nil ?? []
+            gateApprovals = ((try? c.decodeIfPresent(LossyArray<LossyApproval>.self, forKey: .gateApprovals)) ?? nil)?.elements ?? []
+        }
+    }
+
+    private static let maxGatesPerTicket = 32
+
+    /// Matches ASCII `^[a-z][a-z0-9_]{0,39}$` at the UTF-8 byte level.
+    static func isValidGateName(_ s: String) -> Bool {
+        let bytes = s.utf8
+        guard (1...40).contains(bytes.count), let first = bytes.first else {
+            return false
+        }
+        guard first >= UInt8(ascii: "a") && first <= UInt8(ascii: "z") else {
+            return false
+        }
+        return bytes.dropFirst().allSatisfy { b in
+            (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || b == UInt8(ascii: "_")
+        }
+    }
+
+    private static func sanitizeGateList(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for name in raw {
+            let clean = sanitizeSingleLine(name, maxLength: 40)
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            result.append(clean)
+            if result.count >= maxGatesPerTicket { break }
+        }
+        return result
     }
 
     public static func decodeAllowlist(data: Data, includeTitles: Bool = true) -> BoardStatusResult {
@@ -342,7 +528,11 @@ public actor BoardStatusReader {
                 reviewCycles: raw.reviewCycles ?? 0,
                 qaCycles: raw.qaCycles ?? 0,
                 updatedAt: sanitizeSingleLine(raw.updatedAt ?? "", maxLength: 40),
-                title: includeTitles ? raw.title.map { sanitizeSingleLine($0, maxLength: 120) } : nil
+                title: includeTitles ? raw.title.map { sanitizeSingleLine($0, maxLength: 120) } : nil,
+                gates: sanitizeGateList(raw.gates),
+                userApprovedGates: sanitizeGateList(
+                    raw.gateApprovals.compactMap { $0.actor == "user" ? $0.gate : nil }
+                )
             )
         }
 
@@ -351,7 +541,8 @@ public actor BoardStatusReader {
             project: sanitizeSingleLine(rawBoard.project, maxLength: 80),
             updatedAt: sanitizeSingleLine(rawBoard.updatedAt, maxLength: 40),
             maxCycles: rawBoard.config.maxCycles ?? 3,
-            tickets: tickets
+            tickets: tickets,
+            approvalGates: rawBoard.config.approvalGates?.policy ?? .default
         )
         return .loaded(snapshot)
     }

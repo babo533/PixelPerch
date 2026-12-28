@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 SCRIPT = Path(__file__).resolve().parent / "team_board.py"
 
@@ -301,7 +303,7 @@ class TeamBoardTest(unittest.TestCase):
         self.assertEqual(done["status"], "done")
         audit = self.run_json("audit")
         self.assertTrue(audit["ok"])
-        self.assertEqual(audit["schema_version"], "1.0")
+        self.assertEqual(audit["schema_version"], "1.1")
 
     # ------------------------------------------------------------------
     # ADR-001: Board Schema Versioning & Safe Load Validation Tests
@@ -405,12 +407,15 @@ class TeamBoardTest(unittest.TestCase):
                     "--title", f"Mutation under {version}",
                 )
                 reloaded = json.loads(self._board_path().read_text(encoding="utf-8"))
-                self.assertEqual(reloaded["schema_version"], version)
+                # ADR-003 §2.1(4): an older minor (1.0) is lazily stamped to the CLI schema on write;
+                # a newer minor is preserved (never downgraded).
+                expected = "1.1" if version == "1.0" else version
+                self.assertEqual(reloaded["schema_version"], expected)
 
-                # Audit passes; minor > 0 produces forward-compatibility warning
+                # Audit passes; a newer minor than the CLI produces a forward-compatibility warning
                 audit = self.run_json("audit")
                 self.assertTrue(audit["ok"])
-                self.assertEqual(audit["schema_version"], version)
+                self.assertEqual(audit["schema_version"], expected)
                 minor_warnings = [w for w in audit["warnings"] if "schema_version" in w]
                 if version == "1.0":
                     self.assertEqual(minor_warnings, [])
@@ -425,7 +430,7 @@ class TeamBoardTest(unittest.TestCase):
             with self.subTest(schema_version=bad_ver):
                 payload = dict(board, schema_version=bad_ver)
                 self._write_board_json(payload)
-                self._assert_board_error_cli(("status",), str(board_path), bad_ver, "1.0", "incompatible")
+                self._assert_board_error_cli(("status",), str(board_path), bad_ver, "1.1", "incompatible")
                 self._assert_board_error_cli(("init", "--project", "OverwriteAttempt"), str(board_path), bad_ver)
 
     def test_missing_or_malformed_schema_version_rejected(self) -> None:
@@ -557,7 +562,7 @@ class TeamBoardTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1)
                 report = json.loads(proc.stdout)
                 self.assertFalse(report["ok"])
-                self.assertEqual(report["schema_version"], "1.0")
+                self.assertEqual(report["schema_version"], "1.1")
                 self.assertTrue(any("max_cycles" in e for e in report["errors"]), report["errors"])
 
         # (b) counters negative, bool, or non-int
@@ -586,7 +591,7 @@ class TeamBoardTest(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
         report = json.loads(proc.stdout)
         self.assertFalse(report["ok"])
-        self.assertEqual(report["schema_version"], "1.0")
+        self.assertEqual(report["schema_version"], "1.1")
         for coll in ("tickets[0]", "tickets[1]", "tickets[2]", "requests[0]", "requests[1]", "adrs[0]", "reviews[0]", "qa_runs[0]", "messages[0]"):
             self.assertTrue(any(coll in e for e in report["errors"]), f"Missing error for {coll}: {report['errors']}")
 
@@ -893,14 +898,20 @@ class TeamBoardTest(unittest.TestCase):
             "--title", "Req | with `ticks`\r\nand\nnewlines",
         )
 
-        # ADR with pipes, newlines, and backticks in both title and file path
-        self.run_cli(
+        # ADR with pipes, newlines, and backticks in both title and file path.
+        # ADR-005 §2.9 rejects control chars on `adr create --file`, so inject the legacy `\n`
+        # into board.json before calling `render` to keep verifying dashboard sanitization.
+        adr = self.run_json(
             "adr", "create",
             "--actor", "architect",
             "--title", "ADR | Title\nWith `Code`",
-            "--file", "specs/ADR|001`weird`\nname.md",
+            "--file", "specs/ADR|001`weird`name.md",
             "--ticket", tkt["id"],
         )
+        raw_board = json.loads(self._board_path().read_text(encoding="utf-8"))
+        raw_board["adrs"][0]["file"] = "specs/ADR|001`weird`\nname.md"
+        self._write_board_json(raw_board)
+        self.assertEqual(adr["id"], "ADR-001")
 
         # Handoff message with pipes, newlines, and backticks
         self.run_cli(
@@ -912,6 +923,7 @@ class TeamBoardTest(unittest.TestCase):
             "--summary", "Done | part1\r\npart2\rpart3 `ok`",
         )
 
+        self.run_cli("render")
         dashboard = self._dashboard_path().read_text(encoding="utf-8")
         lines = dashboard.splitlines()
 
@@ -1420,6 +1432,1738 @@ class TeamBoardTest(unittest.TestCase):
         self.run_cli("ticket", "transition", "--actor", "developer", "TKT-002", "--to", "in_review")
         s2_rev = self.run_json("next-step", "TKT-002")
         self.assertEqual(s2_rev["next_role"], "code-reviewer")
+
+    def _ticket_in_review_r2(self) -> None:
+        self.run_cli("init", "--project", "RatchetTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Bug Z", "--type", "bug", "--arch-required", "false", "--ac", "Fixed")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes",
+            "--summary", "Fix it", "--finding", "MAJOR|a.py:1|bug",
+        )
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+
+    def test_ratchet_review_fields_stored_listed_and_backward_compatible(self) -> None:
+        self._ticket_in_review_r2()
+        res = self.run_json(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve",
+            "--summary", "Prior MAJOR resolved", "--base-revision", "1", "--diff-range", "abc1234..HEAD~0",
+        )
+        self.assertEqual(res["review"]["base_revision"], 1)
+        self.assertEqual(res["review"]["diff_range"], "abc1234..HEAD~0")
+        self.assertEqual(res["review"]["code_revision"], 2)
+
+        listed = self.run_json("review", "list", "--ticket", "tkt-001")
+        self.assertEqual([r["id"] for r in listed], ["REV-001", "REV-002"])
+        # Omitted values remain absent (backward compatible record shape).
+        self.assertNotIn("base_revision", listed[0])
+        self.assertNotIn("diff_range", listed[0])
+        self.assertEqual(listed[1]["base_revision"], 1)
+        self.assertEqual(listed[1]["diff_range"], "abc1234..HEAD~0")
+        text = self.run_cli("review", "list").stdout
+        self.assertIn("base=r1 diff=abc1234..HEAD~0", text)
+        self.assertEqual(self.run_json("review", "list", "--ticket", "TKT-999"), [])
+        self.assertTrue(self.run_json("audit")["ok"])
+
+    def test_ratchet_review_rejects_bad_diff_range_and_base_revision(self) -> None:
+        self._ticket_in_review_r2()
+        for bad in ("abc", "a...b", "..b", "a..", "a b..c", "a..b..c", "-x..b", "a..-p", ".a..b", ""):
+            proc = self.run_cli(
+                "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve",
+                "--summary", "s", f"--diff-range={bad}", expect_ok=False,
+            )
+            self.assertEqual(proc.returncode, 2, bad)
+            self.assertIn("Invalid --diff-range", proc.stderr, bad)
+            self.assertNotIn("Traceback", proc.stderr)
+        for bad_base in ("2", "3", "-1"):
+            proc = self.run_cli(
+                "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve",
+                "--summary", "s", f"--base-revision={bad_base}", expect_ok=False,
+            )
+            self.assertIn("Invalid --base-revision", proc.stderr)
+        # Nothing was recorded by the rejected submissions.
+        self.assertEqual(len(self.run_json("review", "list")), 1)
+
+        mod = self._load_module()
+        for good in ("a..b", "aaa4702..HEAD", "origin/main..feat/x", "v1.0..v1.1", "HEAD~2..HEAD"):
+            self.assertIsNone(mod.validate_diff_range(good), good)
+        self.assertIsNotNone(mod.validate_diff_range(12))
+
+    def test_audit_validates_ratchet_base_revision_and_diff_range(self) -> None:
+        self._ticket_in_review_r2()
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve",
+            "--summary", "ok", "--base-revision", "1",
+        )
+        board_path = self.root / ".agent-team" / "board.json"
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        self.assertTrue(self.run_json("audit")["ok"])  # valid: base 1 < rev 2; REV-001 absent base
+
+        cases = [
+            (2, None, "base_revision r2 must be < code_revision r2"),
+            (5, None, "base_revision r5 must be < code_revision r2"),
+            (True, None, "base_revision must be a non-negative integer"),
+            ("1", None, "base_revision must be a non-negative integer"),
+            (1, "not-a-range", "invalid diff_range"),
+        ]
+        for base, rng, expected in cases:
+            board["reviews"][1]["base_revision"] = base
+            if rng is None:
+                board["reviews"][1].pop("diff_range", None)
+            else:
+                board["reviews"][1]["diff_range"] = rng
+            board_path.write_text(json.dumps(board), encoding="utf-8")
+            proc = self.run_cli("audit", "--json", expect_ok=False)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["ok"])
+            self.assertTrue(any(expected in e and "REV-002" in e for e in report["errors"]), (base, rng, report))
+
+        # Explicit null values are treated as absent.
+        board["reviews"][1]["base_revision"] = None
+        board["reviews"][1]["diff_range"] = None
+        board_path.write_text(json.dumps(board), encoding="utf-8")
+        self.assertTrue(self.run_json("audit")["ok"])
+
+    # ------------------------------------------------------------------
+    # TKT-012: metrics [--json]
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _h(ts: str, status: str, event: str = "transition") -> dict:
+        return {"timestamp": ts, "actor": "coordinator", "event": event, "status": status, "note": ""}
+
+    def _write_metrics_fixture(self) -> Path:
+        self.run_cli("init", "--project", "MetricsTest")
+        board_path = self.root / ".agent-team" / "board.json"
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        h = self._h
+        d1, d2, d3 = "2026-01-01T", "2026-01-02T", "2026-01-03T"
+
+        def tkt(tid: str, status: str, history, **kw) -> dict:
+            t = {"id": tid, "title": tid, "type": "bug", "priority": "P1", "status": status,
+                 "requires_code": True, "blocked_by": [], "adr_ids": [], "code_revision": 0,
+                 "review_cycles": 0, "qa_cycles": 0, "escalation_required": False}
+            if history is not None:
+                t["history"] = history
+            t.update(kw)
+            return t
+
+        board["tickets"] = [
+            tkt("TKT-001", "done", [
+                h(d1 + "00:00:00Z", "ready", "created"), h(d1 + "01:00:00Z", "in_progress"),
+                h(d1 + "03:00:00Z", "in_review"), h(d1 + "04:00:00Z", "in_qa", "code_review"),
+                h(d1 + "06:00:00Z", "qa_passed", "qa_run"), h(d1 + "10:00:00Z", "done"),
+            ], created_at=d1 + "00:00:00Z", code_revision=1),
+            tkt("TKT-002", "done", [
+                h(d2 + "00:00:00Z", "ready", "created"), h(d2 + "00:30:00Z", "in_progress"),
+                h(d2 + "00:45:00Z", "in_progress", "updated"), h(d2 + "01:00:00Z", "in_review"),
+                h(d2 + "02:00:00Z", "changes_requested", "code_review"), h(d2 + "02:30:00Z", "in_progress"),
+                h(d2 + "03:00:00Z", "in_review"), h(d2 + "03:30:00Z", "in_qa", "code_review"),
+                h(d2 + "04:00:00Z", "changes_requested", "qa_run"), h(d2 + "05:00:00Z", "in_review"),
+                h(d2 + "05:10:00Z", "in_qa", "code_review"), h(d2 + "05:20:00Z", "qa_passed", "qa_run"),
+                h(d2 + "06:00:00Z", "done"),
+            ], created_at=d2 + "00:00:00Z", code_revision=3, review_cycles=1, qa_cycles=1),
+            tkt("TKT-003", "in_review", [
+                h(d3 + "00:00:00Z", "ready", "created"), h(d3 + "01:00:00Z", "in_progress"),
+                h(d3 + "02:00:00Z", "in_review"),
+            ], created_at=d3 + "00:00:00Z", code_revision=1, escalation_required=True),
+            tkt("TKT-004", "done", None),  # missing history + created_at
+            tkt("TKT-005", "backlog", [{"timestamp": "garbage", "status": "backlog"}, "not-a-dict"]),
+        ]
+        board["reviews"] = [
+            {"id": "REV-001", "ticket_id": "TKT-001", "code_revision": 1, "verdict": "approve"},
+            {"id": "REV-002", "ticket_id": "TKT-002", "code_revision": 1, "verdict": "request_changes"},
+            {"id": "REV-003", "ticket_id": "TKT-002", "code_revision": 2, "verdict": "approve"},
+            {"id": "REV-004", "ticket_id": "TKT-002", "code_revision": 3, "verdict": "approve"},
+        ]
+        board["qa_runs"] = [
+            {"id": "QA-001", "ticket_id": "TKT-001", "code_revision": 1, "verdict": "pass"},
+            {"id": "QA-002", "ticket_id": "TKT-002", "code_revision": 2, "verdict": "fail"},
+            {"id": "QA-003", "ticket_id": "TKT-002", "code_revision": 3, "verdict": "pass"},
+        ]
+        board_path.write_text(json.dumps(board, indent=2), encoding="utf-8")
+        return board_path
+
+    def test_metrics_exact_values_from_fixed_timestamps(self) -> None:
+        self._write_metrics_fixture()
+        m = self.run_json("metrics")
+        self.assertEqual(m["tickets_total"], 5)
+
+        lt = m["lead_time"]
+        self.assertEqual(lt["per_ticket"], [
+            {"id": "TKT-001", "lead_time_seconds": 36000.0},
+            {"id": "TKT-002", "lead_time_seconds": 21600.0},
+            {"id": "TKT-004", "lead_time_seconds": None},
+        ])
+        self.assertEqual(
+            (lt["count"], lt["mean_seconds"], lt["median_seconds"], lt["min_seconds"], lt["max_seconds"]),
+            (2, 28800.0, 28800.0, 21600.0, 36000.0),
+        )
+
+        dwell = m["stage_dwell"]
+        self.assertEqual(dwell["per_ticket"]["TKT-001"], {
+            "ready": 3600.0, "in_progress": 7200.0, "in_review": 3600.0, "in_qa": 7200.0, "qa_passed": 14400.0,
+        })
+        self.assertEqual(dwell["per_ticket"]["TKT-002"], {
+            "ready": 1800.0, "in_progress": 3600.0, "in_review": 6000.0,
+            "changes_requested": 5400.0, "in_qa": 2400.0, "qa_passed": 2400.0,
+        })
+        # Current open stage (in_review) of TKT-003 is excluded.
+        self.assertEqual(dwell["per_ticket"]["TKT-003"], {"ready": 3600.0, "in_progress": 3600.0})
+        self.assertIsNone(dwell["per_ticket"]["TKT-004"])
+        self.assertIsNone(dwell["per_ticket"]["TKT-005"])
+        self.assertEqual(dwell["aggregate"], {
+            "ready": {"total_seconds": 9000.0, "intervals": 3, "mean_seconds": 3000.0},
+            "in_progress": {"total_seconds": 14400.0, "intervals": 4, "mean_seconds": 3600.0},
+            "in_review": {"total_seconds": 9600.0, "intervals": 4, "mean_seconds": 2400.0},
+            "changes_requested": {"total_seconds": 5400.0, "intervals": 2, "mean_seconds": 2700.0},
+            "in_qa": {"total_seconds": 9600.0, "intervals": 3, "mean_seconds": 3200.0},
+            "qa_passed": {"total_seconds": 16800.0, "intervals": 2, "mean_seconds": 8400.0},
+        })
+
+        self.assertEqual(m["review"], {
+            "tickets_reviewed": 2, "first_pass_approved": 1, "first_pass_approval_rate": 0.5,
+            "avg_review_cycles": 0.333,
+        })
+        self.assertEqual(m["qa"], {
+            "tickets_tested": 2, "tickets_bounced": 1, "bounce_rate": 0.5, "avg_qa_cycles": 0.333,
+        })
+        self.assertEqual(m["escalation_count"], 1)
+        self.assertEqual(m["wip_by_status"], {"backlog": 1, "in_review": 1})
+        self.assertEqual(m["wip_total"], 2)
+        self.assertEqual(m["skipped"], {"lead_time": ["TKT-004"], "stage_dwell": ["TKT-004", "TKT-005"]})
+
+        text = self.run_cli("metrics").stdout
+        self.assertIn("Lead time (done=2): mean 8.00h, median 8.00h, min 6.00h, max 10.00h", text)
+        self.assertIn("Review first-pass approval: 50% (1/2)", text)
+        self.assertIn("QA bounce rate: 50% (1/2)", text)
+        self.assertIn("WIP by status: backlog=1, in_review=1", text)
+        self.assertIn("Skipped (missing history/timestamps): TKT-004, TKT-005", text)
+
+    def test_metrics_is_read_only_and_handles_empty_board(self) -> None:
+        board_path = self._write_metrics_fixture()
+        dash_path = self.root / ".agent-team" / "BOARD.md"
+        before = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        self.run_cli("metrics")
+        self.run_cli("metrics", "--json")
+        after = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        self.assertEqual(before, after)
+
+        # Fresh/empty board: all aggregates null/zero, no exception.
+        empty_root = tempfile.TemporaryDirectory()
+        self.addCleanup(empty_root.cleanup)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", empty_root.name, "init"], capture_output=True, text=True, check=True
+        )
+        self.assertEqual(proc.returncode, 0)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", empty_root.name, "metrics", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        m = json.loads(proc.stdout)
+        self.assertEqual(m["tickets_total"], 0)
+        self.assertIsNone(m["lead_time"]["mean_seconds"])
+        self.assertIsNone(m["review"]["first_pass_approval_rate"])
+        self.assertIsNone(m["qa"]["bounce_rate"])
+        self.assertEqual((m["wip_total"], m["escalation_count"]), (0, 0))
+
+    # ------------------------------------------------------------------
+    # ADR-003 foundation + TKT-009: schema 1.1, routing, route
+    # ------------------------------------------------------------------
+
+    def _write_frozen_1_0_board(self) -> Path:
+        self.run_cli("init", "--project", "Legacy10")  # creates .agent-team dir/lock
+        board_path = self._board_path()
+        board_path.write_text(json.dumps(FROZEN_1_0_BOARD, indent=2) + "\n", encoding="utf-8")
+        return board_path
+
+    def _snapshot(self, path: Path) -> tuple[bytes, int]:
+        return path.read_bytes(), path.stat().st_mtime_ns
+
+    def test_schema_1_1_init_and_lazy_stamp_rules(self) -> None:
+        init_board = self._init_and_load_raw()
+        self.assertEqual(init_board["schema_version"], "1.1")
+        self.assertNotIn("routing", init_board["config"])  # defaults live in code, not materialized
+        self.assertNotIn("approval_gates", init_board["config"])
+
+        board_path = self._write_frozen_1_0_board()
+        before = self._snapshot(board_path)
+        for args in (("next-step", "TKT-001"), ("route",), ("route", "pm"), ("audit",), ("status",), ("ticket", "show", "TKT-001")):
+            self.run_cli(*args, "--json")
+        self.run_cli("next-step", "TKT-001")
+        self.run_cli("route")
+        self.assertEqual(self._snapshot(board_path), before, "read paths must not write a 1.0 board")
+        self.assertTrue(self.run_json("audit")["ok"])
+        self.run_cli("render")
+        self.assertEqual(board_path.read_bytes(), before[0])
+
+        # First mutating command stamps 1.1 without transforming any field.
+        self.run_cli("request", "create", "--from", "qa", "--kind", "bug", "--title", "stamp me")
+        stamped = json.loads(board_path.read_text(encoding="utf-8"))
+        self.assertEqual(stamped["schema_version"], "1.1")
+        self.assertEqual(stamped["tickets"], FROZEN_1_0_BOARD["tickets"])
+        self.assertNotIn("routing", stamped["config"])
+
+        # A newer minor is never downgraded and audit warns.
+        stamped["schema_version"] = "1.3"
+        self._write_board_json(stamped)
+        self.run_cli("request", "create", "--from", "qa", "--kind", "bug", "--title", "keep 1.3")
+        self.assertEqual(json.loads(board_path.read_text(encoding="utf-8"))["schema_version"], "1.3")
+        audit = self.run_json("audit")
+        self.assertTrue(any("1.3" in w for w in audit["warnings"]))
+
+    def test_route_defaults_partial_config_and_text_output(self) -> None:
+        self.run_cli("init", "--project", "Routing")
+        res = self.run_json("route")
+        self.assertEqual(res, {"routing": [
+            {"role": "coordinator", "tier": "inherit", "source": "default"},
+            {"role": "pm", "tier": "flash", "source": "default"},
+            {"role": "architect", "tier": "pro", "source": "default"},
+            {"role": "developer", "tier": "inherit", "source": "default"},
+            {"role": "code-reviewer", "tier": "pro", "source": "default"},
+            {"role": "qa", "tier": "inherit", "source": "default"},
+        ]})
+        board = json.loads(self._board_path().read_text(encoding="utf-8"))
+        board["config"]["routing"] = {"pm": "flash_lite", "qa": "bogus"}  # partial + one invalid entry
+        self._write_board_json(board)
+        self.assertEqual(self.run_json("route", "pm"), {"role": "pm", "tier": "flash_lite", "source": "config"})
+        self.assertEqual(self.run_json("route", "architect"), {"role": "architect", "tier": "pro", "source": "default"})
+        self.assertEqual(self.run_json("route", "qa"), {"role": "qa", "tier": "inherit", "source": "default"})
+        text = self.run_cli("route").stdout
+        self.assertIn("pm: flash_lite (config)", text)
+        self.assertIn("architect: pro (default)", text)
+        self.assertEqual(self.run_cli("route", "architect").stdout.strip(), "architect: pro (default)")
+        self.run_cli("route", "user", expect_ok=False)  # user is never routable
+
+    def test_route_set_authorization_and_validation_leave_board_unchanged(self) -> None:
+        self.run_cli("init", "--project", "RoutingSet")
+        board_path = self._board_path()
+        res = self.run_json("route", "--set", "pm=flash_lite", "--actor", "coordinator")
+        self.assertIn({"role": "pm", "tier": "flash_lite", "source": "config"}, res["routing"])
+        self.run_cli("route", "--set", "architect=flash", "--set", "qa=pro", "--actor", "user")
+        cfg = json.loads(board_path.read_text(encoding="utf-8"))["config"]["routing"]
+        self.assertEqual(cfg, {"pm": "flash_lite", "architect": "flash", "qa": "pro"})
+
+        before = self._snapshot(board_path)
+        bad_invocations = [
+            ("route", "--set", "pm=pro", "--actor", "pm"),
+            ("route", "--set", "pm=pro", "--actor", "developer"),
+            ("route", "--set", "pm=pro"),
+            ("route", "--set", "foo=pro", "--actor", "coordinator"),
+            ("route", "--set", "user=pro", "--actor", "coordinator"),
+            ("route", "--set", "pm=gpt", "--actor", "coordinator"),
+            ("route", "--set", "pm", "--actor", "coordinator"),
+            ("route", "--set", "=pro", "--actor", "coordinator"),
+            ("route", "--set", "developer=flash", "--set", "pm=nope", "--actor", "user"),
+            ("route", "pm", "--set", "pm=pro", "--actor", "user"),
+        ]
+        for args in bad_invocations:
+            with self.subTest(args=args):
+                proc = self.run_cli(*args, expect_ok=False)
+                self.assertEqual(proc.returncode, 2)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(self._snapshot(board_path), before)
+
+    def test_audit_flags_invalid_routing_config(self) -> None:
+        board = self._init_and_load_raw()
+        board["config"]["routing"] = {"pm": "gpt", "intern": "pro", "qa": "flash"}
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertFalse(report["ok"])
+        self.assertIn("config.routing.pm: invalid tier 'gpt'", report["errors"])
+        self.assertIn("config.routing: unknown role 'intern'", report["errors"])
+        self.assertFalse(any("config.routing.qa" in e for e in report["errors"]))
+        board["config"]["routing"] = ["pm"]
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertTrue(any(e.startswith("config.routing: expected object") for e in report["errors"]))
+        # Runtime still falls back to defaults on a malformed section.
+        self.assertEqual(self.run_json("route", "pm")["source"], "default")
+
+    def test_next_step_reports_model_tier_and_keeps_workflow_tier(self) -> None:
+        self.run_cli("init", "--project", "NSModel")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Bug", "--type", "bug", "--arch-required", "false", "--ac", "x")
+        step = self.run_json("next-step", "TKT-001")
+        self.assertEqual(list(step), [
+            "ticket_id", "status", "tier", "next_role", "action", "reason", "suggested_command",
+            "model_tier", "human_approval_required", "pending_gates",
+        ])
+        self.assertEqual((step["tier"], step["next_role"], step["model_tier"]), ("trio", "developer", "inherit"))
+        self.assertEqual((step["human_approval_required"], step["pending_gates"]), (False, []))
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.assertEqual(self.run_json("next-step", "TKT-001")["model_tier"], "pro")
+        self.run_cli("route", "--set", "code-reviewer=flash", "--actor", "user")
+        self.assertEqual(self.run_json("next-step", "TKT-001")["model_tier"], "flash")
+        text = self.run_cli("next-step", "TKT-001").stdout
+        self.assertIn("next_role=code-reviewer action=audit_diff model=flash", text)
+        self.assertNotIn("Human approval required", text)
+
+        mod = self._load_module()
+        done = {"id": "TKT-9", "status": "done", "type": "bug", "blocked_by": []}
+        step = mod.compute_next_step({"tickets": [done], "config": {}}, done)
+        self.assertEqual((step["next_role"], step["model_tier"], step["human_approval_required"]), ("none", None, False))
+
+    def test_truncation_helpers(self) -> None:
+        mod = self._load_module()
+        self.assertEqual(mod.normalize_single_line("  a\r\n\tb\x1b[31m  c\x7f\u2028d  "), "a b c d")
+        self.assertEqual(mod.truncate_text("abcdef", 4), "abc\u2026")
+        self.assertEqual(mod.truncate_text("abcd", 4), "abcd")
+        self.assertEqual(mod.truncate_text("\U0001F600" * 5, 3), "\U0001F600\U0001F600\u2026")
+        self.assertEqual(mod.truncate_path("src/very/long/path/file.py", 10), "\u2026h/file.py")
+        self.assertEqual(mod.truncate_path("a.py", 10), "a.py")
+
+    # ------------------------------------------------------------------
+    # TKT-011: approval gates
+    # ------------------------------------------------------------------
+
+    def _gate_ticket(self, ticket_type: str = "bug") -> None:
+        self.run_cli("init", "--project", "Gates")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Gate me", "--type", ticket_type,
+                     "--arch-required", "false", "--ac", "x")
+
+    def _to_qa_passed(self, tid: str = "TKT-001") -> None:
+        self.run_cli("ticket", "transition", "--actor", "developer", tid, "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", tid, "--to", "in_review")
+        self.run_cli("review", "submit", "--actor", "code-reviewer", tid, "--verdict", "approve", "--summary", "ok")
+        self.run_cli("qa", "submit", "--actor", "qa", tid, "--verdict", "pass", "--summary", "ok")
+
+    def test_gate_tagging_defaults_and_unknown_rejected(self) -> None:
+        self._gate_ticket()
+        mod = self._load_module()
+        self.assertEqual(mod.effective_approval_gates({"config": {}}), {
+            "pause": ["schema_migration", "auth_permissions", "breaking_api", "push_to_main", "release_tag"],
+            "auto": ["unit_tests", "docs", "chore"],
+        })
+        board_path = self._board_path()
+        before = self._snapshot(board_path)
+        for bad in ("nope", "Schema_Migration", "x" * 41, ""):
+            with self.subTest(gate=bad):
+                proc = self.run_cli("ticket", "update", "--actor", "developer", "TKT-001", "--add-gate", bad, expect_ok=False)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(self._snapshot(board_path), before)
+        self.assertNotIn("gates", json.loads(board_path.read_text())["tickets"][0])  # lazy creation
+        for actor in ("pm", "architect", "coordinator", "developer", "qa"):
+            self.run_cli("ticket", "update", "--actor", actor, "TKT-001", "--add-gate", "docs")
+        t = self.run_json("ticket", "update", "--actor", "architect", "TKT-001", "--add-gate", "schema_migration")
+        self.assertEqual(t["gates"], ["docs", "schema_migration"])
+        self.assertIn("gate_already_tagged:docs", t["history"][-2]["note"])
+        self.assertEqual(t["history"][-1]["note"], "gate+=schema_migration")
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--add-gate", "docs", expect_ok=False)
+        self.run_cli("ticket", "update", "--actor", "code-reviewer", "TKT-001", "--add-gate", "docs", expect_ok=False)
+        # Partial config: custom pause list, auto falls back to defaults.
+        board = json.loads(board_path.read_text())
+        board["config"]["approval_gates"] = {"pause": ["db_wipe"]}
+        self._write_board_json(board)
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--add-gate", "db_wipe")
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--add-gate", "push_to_main", expect_ok=False)
+
+    def test_next_step_gating_approval_and_done_gate(self) -> None:
+        self._gate_ticket()
+        self.run_cli("ticket", "update", "--actor", "architect", "TKT-001", "--add-gate", "schema_migration", "--add-gate", "unit_tests")
+        step = self.run_json("next-step", "TKT-001")
+        self.assertEqual((step["next_role"], step["action"]), ("user", "approve_gates"))
+        self.assertTrue(step["human_approval_required"])
+        self.assertEqual(step["pending_gates"], ["schema_migration"])
+        self.assertIsNone(step["model_tier"])
+        self.assertEqual(step["tier"], "trio")
+        self.assertEqual(step["suggested_command"], "team_board.py ticket update --actor user TKT-001 --approve-gate schema_migration")
+        text = self.run_cli("next-step", "TKT-001").stdout
+        self.assertIn("next_role=user action=approve_gates", text)
+        self.assertIn("  Human approval required: schema_migration", text)
+        self.assertIn("awaiting human approval for schema_migration", " ".join(self.run_json("audit")["warnings"]))
+        self.assertIn("\u23f8 schema_migration", self._dashboard_path().read_text(encoding="utf-8"))
+        self.assertIn("Awaiting human approval: 1", self.run_cli("status").stdout)
+        self.assertEqual(self.run_json("status")["awaiting_human_approval"], 1)
+
+        self._to_qa_passed()
+        board_path = self._board_path()
+        before = self._snapshot(board_path)
+        proc = self.run_cli("ticket", "transition", "--actor", "pm", "TKT-001", "--to", "done", expect_ok=False)
+        self.assertIn("unapproved pause gate(s): schema_migration", proc.stderr)
+        self.assertIn("--actor user TKT-001 --approve-gate", proc.stderr)
+        proc = self.run_cli("ticket", "transition", "--actor", "coordinator", "TKT-001", "--to", "done",
+                            "--force", "--reason", "user said ok", expect_ok=False)
+        self.assertIn("unapproved pause gate(s)", proc.stderr)
+        self.assertEqual(self._snapshot(board_path), before)
+
+        # Approval: non-user rejected; untagged / auto / repeat rejected.
+        for actor in ("coordinator", "pm", "developer", "qa", "architect"):
+            self.run_cli("ticket", "update", "--actor", actor, "TKT-001", "--approve-gate", "schema_migration", expect_ok=False)
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--approve-gate", "breaking_api", expect_ok=False)
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--approve-gate", "unit_tests", expect_ok=False)
+        self.assertEqual(self._snapshot(board_path), before)
+        t = self.run_json("ticket", "update", "--actor", "user", "TKT-001", "--approve-gate", "schema_migration")
+        self.assertEqual(list(t["gate_approvals"][0]), ["gate", "at", "actor"])
+        self.assertEqual((t["gate_approvals"][0]["gate"], t["gate_approvals"][0]["actor"]), ("schema_migration", "user"))
+        proc = self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--approve-gate", "schema_migration", expect_ok=False)
+        self.assertIn("already approved at", proc.stderr)
+
+        step = self.run_json("next-step", "TKT-001")
+        self.assertEqual((step["next_role"], step["human_approval_required"], step["pending_gates"]), ("pm", False, []))
+        self.assertNotIn("\u23f8", self._dashboard_path().read_text(encoding="utf-8"))
+        self.assertEqual(self.run_json("status")["awaiting_human_approval"], 0)
+        # Auto gate never blocks; done succeeds after approval.
+        done = self.run_json("ticket", "transition", "--actor", "pm", "TKT-001", "--to", "done")
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(self.run_json("audit")["ok"])
+
+    def test_user_restrictions_remove_gate_and_escalation_precedence(self) -> None:
+        self._gate_ticket()
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--add-gate", "push_to_main")
+        board_path = self._board_path()
+        before = self._snapshot(board_path)
+        for flags in (("--title", "x"), ("--add-ac", "y"), ("--desc", ""), ("--check-ac", "1"),
+                      ("--approve-gate", "push_to_main", "--title", "z")):
+            with self.subTest(flags=flags):
+                proc = self.run_cli("ticket", "update", "--actor", "user", "TKT-001", *flags, expect_ok=False)
+                self.assertIn("user may only approve or remove gates", proc.stderr)
+        self.run_cli("ticket", "update", "--actor", "coordinator", "TKT-001", "--remove-gate", "push_to_main", expect_ok=False)
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--remove-gate", "docs", expect_ok=False)
+        self.assertEqual(self._snapshot(board_path), before)
+
+        # Escalation wins over approval routing but approval is still reported truthfully.
+        board = json.loads(board_path.read_text())
+        board["tickets"][0]["escalation_required"] = True
+        self._write_board_json(board)
+        step = self.run_json("next-step", "TKT-001")
+        self.assertEqual((step["next_role"], step["action"]), ("coordinator", "arbitrate_escalation"))
+        self.assertEqual((step["human_approval_required"], step["pending_gates"]), (True, ["push_to_main"]))
+        board["tickets"][0]["escalation_required"] = False
+        self._write_board_json(board)
+
+        t = self.run_json("ticket", "update", "--actor", "user", "TKT-001", "--remove-gate", "push_to_main")
+        self.assertEqual(t["gates"], [])
+        self.assertEqual(t["history"][-1]["note"], "gate-=push_to_main")
+        step = self.run_json("next-step", "TKT-001")
+        self.assertEqual((step["next_role"], step["human_approval_required"]), ("developer", False))
+
+        # Gate tagged during arch_review pauses before ready (applies in every active status).
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Feature", "--type", "feature", "--ac", "x")
+        self.run_cli("ticket", "update", "--actor", "architect", "TKT-002", "--add-gate", "breaking_api")
+        self.assertEqual(self.run_json("next-step", "TKT-002")["next_role"], "user")
+
+    def test_audit_flags_gate_problems(self) -> None:
+        self._gate_ticket()
+        board_path = self._board_path()
+        board = json.loads(board_path.read_text())
+        t = board["tickets"][0]
+        t["gates"] = ["schema_migration", "made_up", "schema_migration"]
+        t["gate_approvals"] = [
+            {"gate": "schema_migration", "at": "2026-01-01T00:00:00Z", "actor": "coordinator"},
+            {"gate": "release_tag", "at": "2026-01-01T00:00:00Z", "actor": "user"},
+        ]
+        board["config"]["approval_gates"] = {"pause": ["docs", "Bad-Name"], "auto": ["docs", "docs"]}
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        errs, warns = report["errors"], report["warnings"]
+        self.assertIn("TKT-001: unknown gate 'made_up'", errs)
+        self.assertIn("TKT-001: gate approval for 'schema_migration' by non-user actor 'coordinator'", errs)
+        self.assertTrue(any(e.startswith("config.approval_gates.pause: expected list") for e in errs))
+        self.assertIn("config.approval_gates.auto: duplicate gate names", errs)
+        self.assertIn("TKT-001: duplicate gate tags", warns)
+        self.assertIn("TKT-001: gate approval for 'release_tag' which is not currently tagged", warns)
+
+        # Non-user approval does not count -> still pending; fail-closed for gate removed from config.
+        board["config"]["approval_gates"] = {"pause": ["docs"], "auto": ["unit_tests"]}
+        t["gates"] = ["schema_migration"]
+        t["status"] = "done"
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertIn("TKT-001: closed as done with unapproved pause gate(s): schema_migration", report["errors"])
+        board["config"]["approval_gates"] = {"pause": ["docs"], "auto": ["docs"]}
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertIn("config.approval_gates: gate(s) in both pause and auto: docs", report["errors"])
+
+        # Unhashable gate/status values, missing/empty `at`, and duplicate user approvals must not crash audit.
+        board["config"].pop("approval_gates", None)
+        t["gates"] = ["schema_migration"]
+        t["status"] = ["in_review"]
+        t["gate_approvals"] = [
+            {"gate": ["schema_migration"], "at": "", "actor": "user"},
+            {"gate": {"k": "v"}, "actor": "user"},
+            {"gate": "schema_migration", "at": "2026-01-01T00:00:00Z", "actor": "user"},
+            {"gate": "schema_migration", "at": "2026-01-02T00:00:00Z", "actor": "user"},
+        ]
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        errs = report["errors"]
+        self.assertTrue(any("gate_approvals[0] gate must be a non-empty string" in e for e in errs))
+        self.assertIn("TKT-001: gate_approvals[0] missing or empty 'at' timestamp", errs)
+        self.assertTrue(any("gate_approvals[1] gate must be a non-empty string" in e for e in errs))
+        self.assertIn("TKT-001: gate_approvals[1] missing or empty 'at' timestamp", errs)
+        self.assertIn("TKT-001: duplicate user approval for gate 'schema_migration'", errs)
+        # Also test dict status.
+        t["status"] = {"bad": True}
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertTrue(any("gate_approvals[0] gate must be a non-empty string" in e for e in report["errors"]))
+
+    def test_gate_fail_closed_overlap_and_malformed_gates_block_done(self) -> None:
+        self._gate_ticket()
+        self._to_qa_passed()
+        board_path = self._board_path()
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        # Partial config puts default pause gate in `auto`: pause wins (pause ∩ auto = ∅).
+        board["config"]["approval_gates"] = {"auto": ["schema_migration"]}
+        board["tickets"][0]["gates"] = ["schema_migration"]
+        self._write_board_json(board)
+        mod = self._load_module()
+        eff = mod.effective_approval_gates(board)
+        self.assertNotIn("schema_migration", eff["auto"])
+        self.assertEqual(self.run_json("next-step", "TKT-001")["next_role"], "user")
+        before = self._snapshot(board_path)
+        proc = self.run_cli(
+            "ticket", "transition", "--actor", "coordinator", "TKT-001", "--to", "done",
+            "--force", "--reason", "try bypass overlap", expect_ok=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unapproved pause gate(s): schema_migration", proc.stderr)
+        self.assertEqual(self._snapshot(board_path), before)
+
+        # Malformed non-list `gates` field fails closed on `done` even with --force.
+        board["config"].pop("approval_gates", None)
+        board["tickets"][0]["gates"] = "schema_migration"
+        self._write_board_json(board)
+        before = self._snapshot(board_path)
+        proc = self.run_cli(
+            "ticket", "transition", "--actor", "coordinator", "TKT-001", "--to", "done",
+            "--force", "--reason", "try bypass malformed", expect_ok=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("malformed 'gates' field", proc.stderr)
+        self.assertEqual(self._snapshot(board_path), before)
+
+    # ------------------------------------------------------------------
+    # TKT-007: failed attempts, brief, frozen 1.1 fixture
+    # ------------------------------------------------------------------
+
+    def _init_git_repo(self, path: Path) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "feat/brief"], cwd=str(path), check=True, capture_output=True, env=env)
+        (path / "tracked.py").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tracked.py"], cwd=str(path), check=True, capture_output=True, env=env)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(path), check=True, capture_output=True, env=env)
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(path), check=True, capture_output=True, text=True, env=env
+        ).stdout.strip()
+
+    def _commit_file(self, path: Path, rel: str, content: str, msg: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        target = path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", rel], cwd=str(path), check=True, capture_output=True, env=env)
+        subprocess.run(["git", "commit", "-m", msg], cwd=str(path), check=True, capture_output=True, env=env)
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(path), check=True, capture_output=True, text=True, env=env
+        ).stdout.strip()
+
+    def test_frozen_1_1_board_loads_audits_and_read_paths_are_readonly(self) -> None:
+        self.run_cli("init", "--project", "Schema11")
+        board_path = self._board_path()
+        board_path.write_text(json.dumps(FROZEN_1_1_BOARD, indent=2) + "\n", encoding="utf-8")
+        before = self._snapshot(board_path)
+
+        audit = self.run_json("audit")
+        self.assertTrue(audit["ok"], audit["errors"])
+        self.assertEqual(audit["schema_version"], "1.1")
+        self.assertEqual(audit["errors"], [])
+
+        for args in (("brief", "TKT-001"), ("brief", "TKT-001", "--json"), ("route", "--json"),
+                     ("next-step", "TKT-001", "--json"), ("status", "--json")):
+            self.run_cli(*args)
+        self.assertEqual(self._snapshot(board_path), before)
+
+    def test_failed_attempts_actor_auth_length_normalization_and_revision(self) -> None:
+        self._gate_ticket()
+        board_path = self._board_path()
+        # Lazy creation: field absent before first append.
+        self.assertNotIn("failed_attempts", json.loads(board_path.read_text(encoding="utf-8"))["tickets"][0])
+
+        # Rejected actors leave board unchanged.
+        before = self._snapshot(board_path)
+        for bad_actor in ("pm", "architect", "code-reviewer", "user"):
+            with self.subTest(actor=bad_actor):
+                proc = self.run_cli(
+                    "ticket", "update", "--actor", bad_actor, "TKT-001",
+                    "--add-failed-attempt", "Tried restarting", expect_ok=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                if bad_actor == "user":
+                    self.assertIn("user may only approve or remove gates", proc.stderr)
+                self.assertEqual(self._snapshot(board_path), before)
+
+        # Whitespace/control-only and 281-char summaries rejected with length & limit.
+        for bad_text in ("", "   ", "\r\n\t\x1b", "a" * 281):
+            with self.subTest(text_len=len(bad_text)):
+                proc = self.run_cli(
+                    "ticket", "update", "--actor", "developer", "TKT-001",
+                    "--add-failed-attempt", bad_text, expect_ok=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                if len(bad_text) == 281:
+                    self.assertIn("281", proc.stderr)
+                    self.assertIn("280", proc.stderr)
+                self.assertEqual(self._snapshot(board_path), before)
+
+        # Allowed actors + exact 280 chars + single-line normalization + revision tracking.
+        exact_280 = "x" * 280
+        t = self.run_json("ticket", "update", "--actor", "developer", "TKT-001", "--add-failed-attempt", exact_280)
+        self.assertEqual(list(t["failed_attempts"][0]), ["at", "actor", "revision", "summary"])
+        self.assertEqual(t["failed_attempts"][0]["actor"], "developer")
+        self.assertEqual(t["failed_attempts"][0]["revision"], 0)
+        self.assertEqual(t["failed_attempts"][0]["summary"], exact_280)
+        self.assertIn("failed_attempt+1", t["history"][-1]["note"])
+
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        t = self.run_json(
+            "ticket", "update", "--actor", "qa", "TKT-001",
+            "--add-failed-attempt", "  line1\r\n\tline2\x1b\x7f  end  ",
+        )
+        self.assertEqual(t["failed_attempts"][1]["actor"], "qa")
+        self.assertEqual(t["failed_attempts"][1]["revision"], 1)
+        self.assertEqual(t["failed_attempts"][1]["summary"], "line1 line2 end")
+
+        # Coordinator + processing order (add-failed-attempt before add-gate; bad gate aborts atomically).
+        before_combo = self._snapshot(board_path)
+        proc = self.run_cli(
+            "ticket", "update", "--actor", "coordinator", "TKT-001",
+            "--add-failed-attempt", "should rollback", "--add-gate", "bogus_gate", expect_ok=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(self._snapshot(board_path), before_combo)
+
+        t = self.run_json(
+            "ticket", "update", "--actor", "coordinator", "TKT-001",
+            "--add-failed-attempt", "coord note", "--add-gate", "docs",
+        )
+        self.assertEqual(t["failed_attempts"][2]["actor"], "coordinator")
+        self.assertIn("failed_attempt+1, gate+=docs", t["history"][-1]["note"])
+
+    def test_brief_sections_json_key_order_findings_and_readonly(self) -> None:
+        base_sha = self._init_git_repo(self.root)
+        head_sha = self._commit_file(self.root, "committed.py", "c\n", "commit change")
+        # Tracked uncommitted change + untracked file (untracked must be excluded).
+        (self.root / "tracked.py").write_text("v2\n", encoding="utf-8")
+        (self.root / "untracked.tmp").write_text("ignore me\n", encoding="utf-8")
+
+        self.run_cli("init", "--project", "BriefTest")
+        self.run_cli(
+            "ticket", "create", "--actor", "pm", "--title", "Brief ticket", "--type", "feature",
+            "--desc", "Compact handoff objective.",
+            "--ac", "AC one", "--ac", "AC two", "--ac", "AC three",
+            "--ac", "AC four", "--ac", "AC five", "--ac", "AC six",
+        )
+        self.run_cli("adr", "create", "--actor", "architect", "--title", "Spec", "--ticket", "TKT-001")
+        self.run_cli("ticket", "transition", "--actor", "architect", "TKT-001", "--to", "ready")
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--base-commit", base_sha)
+        self.run_cli("ticket", "update", "--actor", "qa", "TKT-001", "--check-ac", "2")
+        self.run_cli("ticket", "update", "--actor", "architect", "TKT-001", "--add-gate", "schema_migration")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        for i in range(1, 6):
+            self.run_cli("ticket", "update", "--actor", "developer", "TKT-001", "--add-failed-attempt", f"attempt {i}")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes",
+            "--summary", "Old review", "--finding", "BLOCKER|old.py:1|Should not show",
+        )
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes",
+            "--base-revision", "1", "--diff-range", f"{base_sha[:8]}..{head_sha[:8]}",
+            "--summary", "Latest review",
+            "--finding", "BLOCKER|a.py:10|Must fix crash",
+            "--finding", "MAJOR|b.py:20|Check boundary",
+            "--finding", "MINOR|c.py:30|Style nit",
+        )
+
+        board_path = self._board_path()
+        before = self._snapshot(board_path)
+        data = self.run_json("brief", "TKT-001")
+        md = self.run_cli("brief", "TKT-001").stdout
+        self.assertEqual(self._snapshot(board_path), before, "brief must not modify board.json")
+
+        # Exact JSON key order per ADR-003 §2.9.
+        self.assertEqual(list(data), [
+            "brief_version", "ticket_id", "title", "status", "priority", "type", "code_revision",
+            "freshness", "objective", "invariants", "repo_state", "failed_attempts",
+            "failed_attempts_total", "open_findings", "next_action", "truncated",
+        ])
+        self.assertEqual(list(data["freshness"]), ["board_updated_at", "head_sha"])
+        self.assertEqual(list(data["invariants"]), [
+            "unchecked_acceptance_criteria", "unchecked_total", "adr_ids", "pending_gates",
+        ])
+        self.assertEqual(list(data["repo_state"]), [
+            "branch", "base_commit", "head_sha", "changed_files", "changed_files_total",
+            "git_available", "git_error",
+        ])
+        self.assertEqual(list(data["open_findings"]), [
+            "review_id", "code_revision", "verdict", "base_revision", "diff_range", "items",
+        ])
+        self.assertEqual(list(data["next_action"]), [
+            "next_role", "action", "model_tier", "human_approval_required", "suggested_command",
+        ])
+        self.assertEqual(data["brief_version"], 1)
+        self.assertEqual(data["freshness"]["head_sha"], head_sha)
+        self.assertEqual(data["repo_state"]["branch"], "feat/brief")
+        self.assertEqual(data["repo_state"]["base_commit"], base_sha)
+        self.assertEqual(data["repo_state"]["changed_files"], ["committed.py", "tracked.py"])
+        self.assertEqual(data["repo_state"]["changed_files_total"], 2)
+        self.assertTrue(data["repo_state"]["git_available"])
+        self.assertIsNone(data["repo_state"]["git_error"])
+        self.assertEqual([a["index"] for a in data["invariants"]["unchecked_acceptance_criteria"]], [1, 3, 4, 5, 6])
+        self.assertEqual(data["invariants"]["unchecked_total"], 5)
+        self.assertEqual(data["invariants"]["adr_ids"], ["ADR-001"])
+        self.assertEqual(data["invariants"]["pending_gates"], ["schema_migration"])
+        self.assertEqual([a["summary"] for a in data["failed_attempts"]], ["attempt 3", "attempt 4", "attempt 5"])
+        self.assertEqual(data["failed_attempts_total"], 5)
+        self.assertEqual(data["open_findings"]["review_id"], "REV-002")
+        self.assertEqual(data["open_findings"]["base_revision"], 1)
+        self.assertEqual([i["severity"] for i in data["open_findings"]["items"]], ["BLOCKER", "MAJOR"])
+        self.assertEqual(data["next_action"]["next_role"], "user")
+        self.assertTrue(data["next_action"]["human_approval_required"])
+        self.assertTrue(data["truncated"])
+
+        # Fixed Markdown section order and 12-char SHAs.
+        positions = [md.index(h) for h in (
+            "# TKT-001 \u00b7 ",
+            "fresh: board ",
+            "## Objective",
+            "## Invariants",
+            "## Repo",
+            "## Failed attempts (last 3 of 5)",
+            "## Open findings (REV-002 r2)",
+            "## Next",
+        )]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn(head_sha[:12], md)
+        self.assertNotIn(head_sha, md)
+        self.assertIn(base_sha[:12], md)
+        self.assertIn("Gates pending: schema_migration", md)
+        self.assertIn("committed.py, tracked.py", md)
+        self.assertNotIn("untracked.tmp", md)
+        self.assertNotIn("Style nit", md)
+        self.assertNotIn("Should not show", md)
+        self.assertLessEqual(len(md.encode("utf-8")), 1500)
+
+        # Empty sections print `none`; unknown ticket and --max-bytes 511 exit 2.
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Empty", "--type", "chore", "--arch-required", "false")
+        empty_md = self.run_cli("brief", "TKT-002").stdout
+        self.assertEqual(empty_md.count("\nnone\n"), 4)
+        self.assertIsNone(self.run_json("brief", "TKT-002")["open_findings"])
+        self.assertEqual(self.run_cli("brief", "TKT-999", expect_ok=False).returncode, 2)
+        self.assertEqual(self.run_cli("brief", "TKT-001", "--max-bytes", "511", expect_ok=False).returncode, 2)
+        self.assertEqual(self.run_cli("brief", "TKT-001", "--max-bytes", "512").returncode, 0)
+
+    def test_brief_typical_fixture_fits_1500_without_stage3(self) -> None:
+        base_sha = self._init_git_repo(self.root)
+        self._commit_file(self.root, "Sources/Core.swift", "struct Core {}\n", "core")
+        self._commit_file(self.root, "Tests/CoreTests.swift", "func test() {}\n", "tests")
+        self.run_cli("init", "--project", "Typical")
+        self.run_cli(
+            "ticket", "create", "--actor", "pm", "--title", "Typical feature ticket with a clear title",
+            "--type", "feature",
+            "--desc", "Implement compact read-only handoff brief so subagents receive fresh minimal context.",
+            "--ac", "Accept only developer, qa, coordinator for failed attempts",
+            "--ac", "Brief includes objective, invariants, repo state, attempts, findings",
+            "--ac", "Brief includes freshness marker and next action",
+            "--ac", "Markdown brief stays under 1500 bytes for typical tickets",
+            "--ac", "JSON output preserves exact key order and is read-only",
+        )
+        self.run_cli("adr", "create", "--actor", "architect", "--title", "ADR-Brief", "--ticket", "TKT-001")
+        self.run_cli("ticket", "transition", "--actor", "architect", "TKT-001", "--to", "ready")
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--base-commit", base_sha)
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        for i in range(5):
+            attempt_text = (f"Attempt {i}: " + "reproduced timeout under load; " * 10)[:280]
+            self.run_cli("ticket", "update", "--actor", "developer", "TKT-001", "--add-failed-attempt", attempt_text)
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes",
+            "--summary", "Fix three items",
+            "--finding", "BLOCKER|team_board.py:120|Validate base_commit before invoking git diff range",
+            "--finding", "MAJOR|team_board.py:240|Release shared lock prior to spawning git subprocess",
+            "--finding", "MAJOR|team_board.py:310|Ensure brief stdout does not append extra newline past cap",
+        )
+        md = self.run_cli("brief", "TKT-001").stdout
+        self.assertLessEqual(len(md.encode("utf-8")), 1500)
+        self.assertFalse(md.endswith("\u2026\n"), f"Stage 3 should not trigger on typical fixture:\n{md}")
+        self.assertIn("## Next", md)
+
+    def test_brief_pathological_fixture_respects_max_bytes_and_valid_utf8(self) -> None:
+        from unittest import mock
+
+        mod = self._load_module()
+        many_files = [f"src/deeply/nested/module_{i:03d}/component_file_with_long_name_{i:03d}.py" for i in range(200)]
+        ticket = {
+            "id": "TKT-001",
+            "title": "\U0001F525" * 120,
+            "status": "in_progress",
+            "priority": "P0",
+            "type": "feature",
+            "code_revision": 4,
+            "description": ("\U0001F680 multibyte description text ") * 200,
+            "acceptance_criteria": [{"text": "\u2705 " * 80, "verified": False} for _ in range(8)],
+            "adr_ids": ["ADR-003"],
+            "gates": ["schema_migration", "breaking_api"],
+            "branch": "feat/pathological-\U0001F389",
+            "base_commit": "a" * 40,
+            "failed_attempts": [
+                {"at": "2026-12-26T10:00:00Z", "actor": "developer", "revision": i, "summary": "\u26a0\ufe0f " * 90}
+                for i in range(6)
+            ],
+            "blocked_by": [],
+        }
+        board = {
+            "updated_at": "2026-12-26T12:00:00Z",
+            "config": {},
+            "tickets": [ticket],
+            "reviews": [{
+                "id": "REV-099",
+                "ticket_id": "TKT-001",
+                "code_revision": 4,
+                "verdict": "request_changes",
+                "findings": [
+                    {"severity": "BLOCKER", "location": "very/long/path/" * 5, "message": "\U0001F41B " * 80}
+                    for _ in range(7)
+                ],
+            }],
+        }
+        fake_git = {
+            "head_sha": "b" * 40,
+            "git_branch": "feat/ignored",
+            "changed_files": many_files,
+            "git_available": True,
+            "git_error": None,
+        }
+        with mock.patch.object(mod, "_git_repo_state", return_value=fake_git):
+            for cap in (1500, 512):
+                with self.subTest(max_bytes=cap):
+                    res = mod.build_brief(board, ticket, self.root, max_bytes=cap)
+                    raw = res["markdown"].encode("utf-8")
+                    self.assertLessEqual(len(raw), cap)
+                    self.assertEqual(raw.decode("utf-8", "strict"), res["markdown"])
+                    if cap == 512:
+                        self.assertTrue(res["markdown"].endswith("\u2026\n"))
+                    data = res["json"]
+                    self.assertEqual(len(data["repo_state"]["changed_files"]), 50)
+                    self.assertEqual(data["repo_state"]["changed_files_total"], 200)
+                    self.assertTrue(data["truncated"])
+
+    def test_brief_git_error_degradation_and_option_injection_guard(self) -> None:
+        from unittest import mock
+
+        # Non-repo directory -> not_a_repo, exit 0.
+        self.run_cli("init", "--project", "NoGit")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "No git", "--type", "chore", "--arch-required", "false")
+        res = self.run_json("brief", "TKT-001")
+        self.assertFalse(res["repo_state"]["git_available"])
+        self.assertEqual(res["repo_state"]["git_error"], "not_a_repo")
+        self.assertIn("git unavailable (not_a_repo)", self.run_cli("brief", "TKT-001").stdout)
+
+        # PATH="" -> git_not_found, exit 0.
+        env_no_path = {k: v for k, v in os.environ.items() if k != "PATH"}
+        env_no_path["PATH"] = ""
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), "brief", "TKT-001", "--json"],
+            capture_output=True, text=True, check=True, env=env_no_path,
+        )
+        no_git_json = json.loads(proc.stdout)
+        self.assertFalse(no_git_json["repo_state"]["git_available"])
+        self.assertEqual(no_git_json["repo_state"]["git_error"], "git_not_found")
+
+        # Option-injection guard & bad_base_commit inside a real git repo.
+        self._init_git_repo(self.root)
+        injected_file = self.root / "should-not-exist.txt"
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", f"--base-commit=--output={injected_file}")
+        res = self.run_json("brief", "TKT-001")
+        self.assertTrue(res["repo_state"]["git_available"])
+        self.assertEqual(res["repo_state"]["git_error"], "invalid_base_commit")
+        self.assertFalse(injected_file.exists())
+
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--base-commit", "deadbeefdeadbeef")
+        res = self.run_json("brief", "TKT-001")
+        self.assertTrue(res["repo_state"]["git_available"])
+        self.assertEqual(res["repo_state"]["git_error"], "bad_base_commit")
+
+        # Timeout stops at first timeout.
+        mod = self._load_module()
+        with mock.patch.object(mod.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 2.0)) as mocked:
+            state = mod._git_repo_state(self.root, "HEAD~1")
+            self.assertEqual(mocked.call_count, 1)
+            self.assertFalse(state["git_available"])
+            self.assertEqual(state["git_error"], "timeout")
+
+        # Lock release: LOCK_EX must succeed non-blocking inside _git_repo_state during cmd_brief.
+        import argparse
+        import fcntl
+        import io
+
+        lock_path = self.root / ".agent-team" / ".lock"
+        lock_acquired = []
+
+        def check_lock_released(cwd: Path, base_commit: str | None) -> dict[str, Any]:
+            fd = os.open(str(lock_path), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_acquired.append(True)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                lock_acquired.append(False)
+            finally:
+                os.close(fd)
+            return {"head_sha": None, "git_branch": None, "changed_files": [], "git_available": False, "git_error": "not_a_repo"}
+
+        with mock.patch.object(mod, "_git_repo_state", side_effect=check_lock_released):
+            with mock.patch.object(sys, "stdout", new_callable=io.StringIO):
+                mod.cmd_brief(argparse.Namespace(ticket_id="TKT-001", json=True, max_bytes=1500), self.root)
+        self.assertEqual(lock_acquired, [True])
+
+        # Non-UTF-8 filenames under core.quotepath=false must not crash brief (errors="replace").
+        subprocess.run(["git", "config", "core.quotepath", "false"], cwd=str(self.root), check=True, capture_output=True)
+        bad_bytes_path = os.fsencode(self.root) + b"/bad-\xffname.py"
+        with open(bad_bytes_path, "wb") as fh:
+            fh.write(b"x\n")
+        subprocess.run(["git", "add", "--", os.fsdecode(bad_bytes_path)], cwd=str(self.root), check=True, capture_output=True)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "commit", "-m", "non-utf8"], cwd=str(self.root), check=True, capture_output=True, env=env_git)
+        with open(bad_bytes_path, "wb") as fh:
+            fh.write(b"y\n")
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--base-commit", "")
+        res = self.run_json("brief", "TKT-001")
+        self.assertTrue(res["repo_state"]["git_available"])
+        self.assertTrue(any("bad-" in f and "\ufffd" in f for f in res["repo_state"]["changed_files"]))
+        # Also verify errors="replace" is passed directly in subprocess.run call.
+        seen_kwargs: list[dict[str, Any]] = []
+        real_run = subprocess.run
+
+        def spy_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            seen_kwargs.append(kwargs)
+            return real_run(*args, **kwargs)
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=spy_run):
+            mod._git_repo_state(self.root, None)
+        self.assertTrue(seen_kwargs and all(kw.get("errors") == "replace" for kw in seen_kwargs))
+
+    def test_audit_flags_failed_attempts_problems(self) -> None:
+        self._gate_ticket()
+        board_path = self._board_path()
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        t = board["tickets"][0]
+        t["failed_attempts"] = "not-a-list"
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertIn("TKT-001: failed_attempts must be a list", report["errors"])
+
+        t["failed_attempts"] = [
+            "bad-entry",
+            {"at": "2026-01-01T00:00:00Z"},
+            {"at": "2026-01-01T00:00:00Z", "actor": "pm", "revision": True, "summary": "   "},
+            {"at": "2026-01-01T00:00:00Z", "actor": "developer", "revision": -1, "summary": "x" * 281},
+            {"at": "2026-01-01T00:00:00Z", "actor": ["developer"], "revision": 0, "summary": "list actor"},
+            {"at": "2026-01-01T00:00:00Z", "actor": {"role": "qa"}, "revision": 0, "summary": "dict actor"},
+        ]
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        errs = report["errors"]
+        self.assertIn("TKT-001: failed_attempts[0] must be an object", errs)
+        self.assertTrue(any("failed_attempts[1] missing required field(s)" in e for e in errs))
+        self.assertIn("TKT-001: failed_attempts[2] invalid actor 'pm'", errs)
+        self.assertTrue(any("failed_attempts[2] revision must be an integer >= 0" in e for e in errs))
+        self.assertIn("TKT-001: failed_attempts[2] summary must be a non-empty string", errs)
+        self.assertTrue(any("failed_attempts[3] revision must be an integer >= 0" in e for e in errs))
+        self.assertTrue(any("failed_attempts[3] summary exceeds 280 characters (281)" in e for e in errs))
+        self.assertTrue(any("failed_attempts[4] invalid actor" in e for e in errs))
+        self.assertTrue(any("failed_attempts[5] invalid actor" in e for e in errs))
+
+        # > 50 valid entries -> warning only (ok remains True).
+        t["failed_attempts"] = [
+            {"at": "2026-01-01T00:00:00Z", "actor": "developer", "revision": 0, "summary": f"attempt {i}"}
+            for i in range(51)
+        ]
+        self._write_board_json(board)
+        report = self.run_json("audit")
+        self.assertTrue(report["ok"])
+        self.assertTrue(any("consider splitting the ticket" in w for w in report["warnings"]))
+
+    # ------------------------------------------------------------------
+    # ADR-005: TKT-016 secret/control scrubber + TKT-015 git checkpoints
+    # ------------------------------------------------------------------
+
+    def _fake_tokens(self) -> dict[str, str]:
+        """Construct synthetic fake tokens dynamically so no realistic literal is committed."""
+        return {
+            "pem_rsa": "-----BEGIN " + "RSA PRIVATE KEY-----\n" + "A" * 40 + "\n-----END RSA PRIVATE KEY-----",
+            "pem_pkcs8": "-----BEGIN " + "PRIVATE KEY-----\n" + "B" * 40 + "\n-----END PRIVATE KEY-----",
+            "pem_openssh_trunc": "-----BEGIN " + "OPENSSH PRIVATE KEY-----\n" + "C" * 40,
+            "pem_pgp": "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\n" + "D" * 40 + "\n-----END PGP PRIVATE KEY BLOCK-----",
+            "anthropic": "sk-" + "ant-api03-" + "A" * 24,
+            "openai_bare": "sk-" + "A" * 24,
+            "openai_proj": "sk-" + "proj-" + "A1_b-" * 5,
+            "openai_svc": "sk-" + "svcacct-" + "B" * 24,
+            "openai_admin": "sk-" + "admin-" + "C" * 24,
+            "ghp": "gh" + "p_" + "a1" * 18,
+            "gho": "gh" + "o_" + "b2" * 18,
+            "ghu": "gh" + "u_" + "c3" * 18,
+            "ghs": "gh" + "s_" + "d4" * 18,
+            "ghr": "gh" + "r_" + "e5" * 18,
+            "github_pat": "github" + "_pat_" + "f6_" * 10,
+            "aws": "AK" + "IA" + "0123456789ABCDEF",
+            "slack_b": "xox" + "b-" + "111111-222222-AABBCCDD",
+            "slack_a": "xox" + "a-" + "111111-222222-AABBCCDD",
+            "slack_p": "xox" + "p-" + "111111-222222-AABBCCDD",
+            "slack_r": "xox" + "r-" + "111111-222222-AABBCCDD",
+            "slack_s": "xox" + "s-" + "111111-222222-AABBCCDD",
+        }
+
+    def test_secret_scrubber_tp_fp_ctrl_idempotence_and_perf(self) -> None:
+        import time
+
+        mod = self._load_module()
+        tok = self._fake_tokens()
+        tp_vectors = [
+            (tok["pem_rsa"], "pem_private_key"),
+            (tok["pem_pkcs8"], "pem_private_key"),
+            (tok["pem_openssh_trunc"], "pem_private_key"),
+            (tok["pem_pgp"], "pem_private_key"),
+            (tok["anthropic"], "anthropic_api_key"),
+            (tok["openai_bare"], "openai_api_key"),
+            (tok["openai_proj"], "openai_api_key"),
+            (tok["openai_svc"], "openai_api_key"),
+            (tok["openai_admin"], "openai_api_key"),
+            (tok["ghp"], "github_token"),
+            (tok["gho"], "github_token"),
+            (tok["ghu"], "github_token"),
+            (tok["ghs"], "github_token"),
+            (tok["ghr"], "github_token"),
+            (tok["github_pat"], "github_token"),
+            (tok["aws"], "aws_access_key"),
+            (tok["slack_b"], "slack_token"),
+            (tok["slack_a"], "slack_token"),
+            (tok["slack_p"], "slack_token"),
+            (tok["slack_r"], "slack_token"),
+            (tok["slack_s"], "slack_token"),
+            ("\x1b[31m" + ("sk-" + "Z" * 24) + "\x1b[0m", "openai_api_key"),
+            ("sk-" + "\x00" + "Z" * 24, "openai_api_key"),
+        ]
+        for value, expected_rule in tp_vectors:
+            with self.subTest(rule=expected_rule, prefix=value[:16]):
+                self.assertEqual(mod.detect_secrets(value), [expected_rule])
+                redacted = mod.redact_secrets(value)
+                self.assertEqual(redacted, f"[REDACTED:{expected_rule}]")
+                self.assertEqual(mod.redact_secrets(redacted), redacted)
+
+        # Mixed line with delimiters preserved.
+        mixed = f'ANTHROPIC="{tok["anthropic"]}", GH=({tok["ghp"]}), AWS={tok["aws"]}.'
+        self.assertEqual(mod.detect_secrets(mixed), ["anthropic_api_key", "github_token", "aws_access_key"])
+        self.assertEqual(
+            mod.redact_secrets(mixed),
+            'ANTHROPIC="[REDACTED:anthropic_api_key]", GH=([REDACTED:github_token]), AWS=[REDACTED:aws_access_key].',
+        )
+
+        # False-positive vectors must remain untouched.
+        fp_vectors = [
+            "sk-short123",
+            "sk-ant-short",
+            "ghp_example",
+            "github_pat_short",
+            "xoxb-example",
+            "sk-feature-flag-toggle-v2",
+            "task-" + "A" * 24,
+            "my-sk-" + "C" * 24,
+            "my_ghp_" + "A" * 36,
+            "AKIA12345",
+            "AKIA" + "0" * 17,
+            "akia" + "0" * 16,
+            "xoxc-111111-222222-AABBCCDD",
+            "-----BEGIN " + "PUBLIC KEY-----\n" + "A" * 40 + "\n-----END PUBLIC KEY-----",
+            "-----BEGIN ... PRIVATE KEY-----",
+            "[REDACTED:openai_api_key]",
+            "a1b2c3d4" * 5,
+        ]
+        for value in fp_vectors:
+            with self.subTest(fp=value[:24]):
+                self.assertEqual(mod.detect_secrets(value), [])
+                self.assertEqual(mod.redact_secrets(value), value)
+
+        # Control/ANSI stripping vectors.
+        self.assertEqual(mod.strip_control_chars("\x1b[31merror\x1b[0m"), "error")
+        self.assertEqual(mod.strip_control_chars("\x1b[?25lhi\x1b[?25h"), "hi")
+        self.assertEqual(mod.strip_control_chars("\x1b]0;title\x07ok"), "ok")
+        self.assertEqual(mod.strip_control_chars("\x1b]0;t\x1b\\ok"), "ok")
+        ctrl_sample = "a\x00b\x07c\x08d\x0be\x0cf\x1eg\x7fh"
+        self.assertEqual(mod.strip_control_chars(ctrl_sample, multiline=True), "abcdefgh")
+        self.assertEqual(mod.strip_control_chars(ctrl_sample, multiline=False), "a b c d e f g h")
+        self.assertEqual(mod.strip_control_chars("line1\n\tline2\r\nline3", multiline=True), "line1\n\tline2\nline3")
+
+        # validate_diff_range rejects ANSI and control chars (closes TKT-008 MINOR).
+        for bad_dr in ("abc..\x1b[31mdef", "abc\x00..def", "abc\x7f..def"):
+            with self.subTest(diff_range=repr(bad_dr)):
+                err = mod.validate_diff_range(bad_dr)
+                self.assertIsNotNone(err)
+                self.assertIn("control or ANSI", err or "")
+
+        # Linear-time performance on 100 KB adversarial inputs.
+        for adv in ("sk-" * 34000, ("-----BEGIN " + "PRIVATE KEY-----") * 3800):
+            start = time.monotonic()
+            _ = mod.redact_secrets(adv)
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5, f"Scrubber too slow on 100KB input: {elapsed:.3f}s")
+
+    def test_write_paths_reject_secrets_and_never_echo(self) -> None:
+        self.run_cli("init", "--project", "ScrubWrites")
+        board_path = self._board_path()
+        tok = self._fake_tokens()
+        secret = tok["openai_bare"]
+        nul_secret = "sk-" + "\x00" + "Z" * 24
+
+        # Create clean baseline ticket, request, ADR, review, QA-ready ticket.
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Clean", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.run_cli("request", "create", "--from", "developer", "--kind", "bug", "--title", "Clean req")
+        self.run_cli("adr", "create", "--actor", "architect", "--title", "Clean ADR", "--ticket", "TKT-001")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+
+        before = self._snapshot(board_path)
+        reject_cases = [
+            ("ticket", "create", "--actor", "pm", "--title", secret),
+            ("ticket", "create", "--actor", "pm", "--title", "ok", "--desc", tok["anthropic"]),
+            ("ticket", "create", "--actor", "pm", "--title", "ok", "--ac", tok["ghp"]),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--title", secret),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--desc", tok["aws"]),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--owner", tok["slack_b"]),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--branch", tok["ghp"]),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--base-commit", "abc\x1b[31mdef"),
+            ("ticket", "update", "--actor", "pm", "TKT-001", "--add-ac", tok["pem_rsa"]),
+            ("ticket", "update", "--actor", "developer", "TKT-001", "--add-failed-attempt", secret),
+            ("ticket", "transition", "--actor", "coordinator", "TKT-001", "--to", "blocked", "--note", secret),
+            ("request", "create", "--from", "qa", "--kind", "bug", "--title", secret),
+            ("request", "create", "--from", "qa", "--kind", "bug", "--title", "ok", "--details", tok["aws"]),
+            ("request", "triage", "--actor", "pm", "REQ-001", "--decision", "decline", "--note", secret),
+            ("request", "triage", "--actor", "pm", "REQ-001", "--decision", "accept", "--title", secret),
+            ("request", "triage", "--actor", "pm", "REQ-001", "--decision", "accept", "--ac", secret),
+            ("adr", "create", "--actor", "architect", "--title", secret),
+            ("adr", "create", "--actor", "architect", "--title", "ok", "--summary", tok["github_pat"]),
+            ("adr", "create", "--actor", "architect", "--title", "ok", "--file", "docs/a\x07b.md"),
+            ("adr", "update", "--actor", "architect", "ADR-001", "--summary", secret),
+            ("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes", "--summary", secret),
+            ("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes", "--summary", "ok", "--finding", f"MAJOR|a.py:1|{secret}"),
+            ("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes", "--summary", "ok", "--files-reviewed", "a\x1b[31mb.py"),
+            ("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes", "--summary", "ok", "--diff-range", "abc..\x1b[31mdef"),
+            ("message", "log", "--from", "developer", "--to", "pm", "--intent", "status", "--summary", secret),
+        ]
+        for argv in reject_cases:
+            with self.subTest(argv=argv[:4]):
+                proc = self.run_cli(*argv, expect_ok=False)
+                self.assertEqual(proc.returncode, 2)
+                self.assertNotIn(secret, proc.stdout + proc.stderr)
+                self.assertNotIn(tok["anthropic"], proc.stdout + proc.stderr)
+                self.assertNotIn(tok["ghp"], proc.stdout + proc.stderr)
+                self.assertNotIn(tok["aws"], proc.stdout + proc.stderr)
+                self.assertEqual(self._snapshot(board_path), before)
+
+        # OS execve forbids embedded NUL in subprocess argv; verify those cases in-process via main().
+        import contextlib
+        import io
+
+        mod = self._load_module()
+        nul_cases = [
+            ["--root", str(self.root), "ticket", "create", "--actor", "pm", "--title", nul_secret],
+            ["--root", str(self.root), "ticket", "update", "--actor", "pm", "TKT-001", "--worktree-path", "/tmp/a\x00b"],
+            ["--root", str(self.root), "message", "log", "--from", "developer", "--to", "pm", "--intent", "status", "--summary", "ok", "--ref", "r\x001"],
+        ]
+        for argv in nul_cases:
+            with self.subTest(in_process=argv[2:4]):
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = mod.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertNotIn(nul_secret, out_buf.getvalue() + err_buf.getvalue())
+                self.assertEqual(self._snapshot(board_path), before)
+
+        # qa submit rejects secrets BEFORE creating auto_bug request.
+        self.run_cli("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve", "--summary", "ok")
+        before_qa = self._snapshot(board_path)
+        for qa_args in (
+            ("qa", "submit", "--actor", "qa", "TKT-001", "--verdict", "fail", "--auto-file-bug", "--summary", secret),
+            ("qa", "submit", "--actor", "qa", "TKT-001", "--verdict", "fail", "--summary", "ok", "--check", f"FAIL|crit|{secret}"),
+            ("qa", "submit", "--actor", "qa", "TKT-001", "--verdict", "fail", "--summary", "ok", "--command", f"curl {tok['ghp']}"),
+        ):
+            proc = self.run_cli(*qa_args, expect_ok=False)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn(secret, proc.stdout + proc.stderr)
+            self.assertNotIn(tok["ghp"], proc.stdout + proc.stderr)
+            self.assertEqual(self._snapshot(board_path), before_qa)
+
+    def test_brief_redacts_before_truncation_and_audit_warns_without_echo(self) -> None:
+        self.run_cli("init", "--project", "ScrubRead")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "\x1b[31mTitle\x1b[0m", "--type", "bug", "--arch-required", "false")
+        tok = self._fake_tokens()
+        secret = tok["openai_bare"]
+        board_path = self._board_path()
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        # Place secret at index 185 (after space boundary) of a >210-char description to verify redaction runs BEFORE truncation.
+        board["tickets"][0]["description"] = ("d" * 184) + " " + secret + " tail"
+        board["tickets"][0]["failed_attempts"] = [
+            {"at": "2026-12-28T00:00:00Z", "actor": "developer", "revision": 0, "summary": ("f" * 109) + " " + tok["anthropic"]},
+        ]
+        board["reviews"].append({
+            "id": "REV-001", "ticket_id": "TKT-001", "code_revision": 1,
+            "actor": "code-reviewer", "recorded_by": "coordinator", "verdict": "request_changes",
+            "summary": "s", "diff_range": f"abc..{tok['ghp']}",
+            "findings": [{"severity": "BLOCKER", "location": "a.py:1", "message": ("m" * 109) + " " + tok["aws"]}],
+            "files_reviewed": [], "timestamp": "2026-12-28T00:00:00Z",
+        })
+        board["tickets"][0]["history"][0]["note"] = "ansi \x1b[31mhere\x1b[0m"
+        self._write_board_json(board)
+
+        brief_json = self.run_cli("brief", "TKT-001", "--json").stdout
+        brief_md = self.run_cli("brief", "TKT-001").stdout
+        for output in (brief_json, brief_md):
+            for leaked in (secret, secret[:10], tok["anthropic"], tok["anthropic"][:10], tok["aws"], tok["aws"][:10]):
+                self.assertNotIn(leaked, output)
+            self.assertNotIn("\x1b[", output)
+        self.assertNotIn(tok["ghp"], brief_json)
+        self.assertIn("[REDACTED:", brief_json)
+
+        audit = self.run_json("audit")
+        self.assertTrue(audit["ok"])
+        joined_warns = "\n".join(audit["warnings"])
+        self.assertIn("TKT-001.description: potential unredacted secret (openai_api_key)", joined_warns)
+        self.assertIn("TKT-001.failed_attempts[0].summary: potential unredacted secret (anthropic_api_key)", joined_warns)
+        self.assertIn("REV-001.findings[0].message: potential unredacted secret (aws_access_key)", joined_warns)
+        self.assertIn("TKT-001.history[0].note: contains disallowed control/ANSI characters", joined_warns)
+        for raw_secret in (secret, tok["anthropic"], tok["aws"], tok["ghp"]):
+            self.assertNotIn(raw_secret, joined_warns)
+
+    def _git_capture(self, cwd: Path, *args: str) -> bytes:
+        return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True).stdout
+
+    def test_checkpoint_hidden_ref_hygiene_and_in_review_hook(self) -> None:
+        self._init_git_repo(self.root)
+        # Partially staged edit, unstaged edit, untracked file, NO .gitignore (.agent-team/ present).
+        (self.root / "staged.py").write_text("staged-v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged.py"], cwd=str(self.root), check=True, capture_output=True)
+        (self.root / "tracked.py").write_text("unstaged-edit\n", encoding="utf-8")
+        (self.root / "untracked.py").write_text("untracked-content\n", encoding="utf-8")
+
+        self.run_cli("init", "--project", "Checkpoints")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "CP ticket", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.assertFalse((self.root / ".gitignore").exists())
+
+        log_before = self._git_capture(self.root, "log", "--oneline")
+        log_refs_before = self._git_capture(self.root, "log", "--branches", "--tags", "--remotes", "--oneline")
+        branches_before = self._git_capture(self.root, "branch", "-a")
+        tags_before = self._git_capture(self.root, "tag")
+        status_before = self._git_capture(self.root, "status", "--porcelain")
+        head_before = self._git_capture(self.root, "rev-parse", "HEAD")
+        index_before = (self.root / ".git" / "index").read_bytes()
+
+        # Non-authorized actors rejected on checkpoint.
+        for bad_actor in ("pm", "architect", "qa", "code-reviewer", "user"):
+            self.assertEqual(self.run_cli("checkpoint", "TKT-001", "--actor", bad_actor, expect_ok=False).returncode, 2)
+
+        cp = self.run_json("checkpoint", "TKT-001")
+        self.assertEqual(cp["ref"], "refs/agent-team/TKT-001/r0")
+        self.assertFalse(cp["overwrote_existing"])
+        self.assertEqual(self._git_capture(self.root, "rev-parse", cp["ref"]).decode().strip(), cp["commit"])
+
+        # Real git state completely untouched (hidden ref is outside branches/tags/remotes/HEAD).
+        self.assertEqual(self._git_capture(self.root, "log", "--oneline"), log_before)
+        self.assertEqual(self._git_capture(self.root, "log", "--branches", "--tags", "--remotes", "--oneline"), log_refs_before)
+        self.assertEqual(self._git_capture(self.root, "branch", "-a"), branches_before)
+        self.assertEqual(self._git_capture(self.root, "tag"), tags_before)
+        self.assertEqual(self._git_capture(self.root, "status", "--porcelain"), status_before)
+        self.assertEqual(self._git_capture(self.root, "rev-parse", "HEAD"), head_before)
+        self.assertEqual((self.root / ".git" / "index").read_bytes(), index_before)
+
+        # Tree includes staged/unstaged/untracked files and excludes .agent-team/.
+        tree_files = set(self._git_capture(self.root, "ls-tree", "-r", "--name-only", cp["commit"]).decode().splitlines())
+        self.assertTrue({"tracked.py", "staged.py", "untracked.py"}.issubset(tree_files))
+        self.assertFalse(any(p.startswith(".agent-team") for p in tree_files))
+
+        # Re-checkpointing same rev reports overwrote_existing=True and exact key order in board.json.
+        cp2 = self.run_json("checkpoint", "TKT-001", "--actor", "coordinator")
+        self.assertTrue(cp2["overwrote_existing"])
+        stored = json.loads(self._board_path().read_text(encoding="utf-8"))["tickets"][0]["revision_refs"]["0"]
+        self.assertEqual(list(stored), ["ref", "commit", "tree", "at", "worktree"])
+
+        # in_progress -> in_review hook creates hidden ref r1 automatically (also test with .gitignore ignoring .agent-team/).
+        (self.root / ".gitignore").write_text(".agent-team/\n", encoding="utf-8")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        t_rev = self.run_json("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        self.assertIn("1", t_rev["revision_refs"])
+        self.assertEqual(t_rev["revision_refs"]["1"]["ref"], "refs/agent-team/TKT-001/r1")
+        self.assertEqual(self._git_capture(self.root, "rev-parse", "refs/agent-team/TKT-001/r1").decode().strip(), t_rev["revision_refs"]["1"]["commit"])
+        r1_files = set(self._git_capture(self.root, "ls-tree", "-r", "--name-only", t_rev["revision_refs"]["1"]["commit"]).decode().splitlines())
+        self.assertFalse(any(p.startswith(".agent-team") for p in r1_files))
+        self.assertTrue(self.run_json("audit")["ok"])
+
+    def test_checkpoint_tracked_and_gitignored_agent_team(self) -> None:
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        for pattern in (".agent-team/", ".agent-team"):
+            with self.subTest(gitignore_pattern=pattern), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                self._init_git_repo(repo)
+                subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(repo), "init", "--project", "TrackedIgnored"],
+                    check=True, capture_output=True,
+                )
+                subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(repo), "ticket", "create",
+                     "--actor", "pm", "--title", "Tracked ignored", "--type", "bug",
+                     "--arch-required", "false", "--ac", "ok"],
+                    check=True, capture_output=True,
+                )
+                (repo / ".gitignore").write_text(f"{pattern}\n", encoding="utf-8")
+                subprocess.run(["git", "add", ".gitignore"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+                subprocess.run(["git", "add", "-f", ".agent-team/board.json"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+                subprocess.run(["git", "commit", "-m", "track ignored board"], cwd=str(repo), check=True, capture_output=True, env=env_git)
+
+                # Explicit checkpoint must succeed and exclude .agent-team/.
+                cp_proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(repo), "checkpoint", "TKT-001", "--json"],
+                    check=True, capture_output=True, text=True,
+                )
+                cp = json.loads(cp_proc.stdout)
+                cp_files = set(self._git_capture(repo, "ls-tree", "-r", "--name-only", cp["commit"]).decode().splitlines())
+                self.assertFalse(any(p.startswith(".agent-team") for p in cp_files))
+                self.assertIn("tracked.py", cp_files)
+
+                # in_progress -> in_review hook must succeed without warning and exclude .agent-team/.
+                subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(repo), "ticket", "transition",
+                     "--actor", "developer", "TKT-001", "--to", "in_progress"],
+                    check=True, capture_output=True,
+                )
+                tr_proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(repo), "ticket", "transition",
+                     "--actor", "developer", "TKT-001", "--to", "in_review", "--json"],
+                    check=True, capture_output=True, text=True,
+                )
+                self.assertNotIn("WARNING:", tr_proc.stderr)
+                t_rev = json.loads(tr_proc.stdout)
+                self.assertIn("1", t_rev["revision_refs"])
+                r1_files = set(self._git_capture(repo, "ls-tree", "-r", "--name-only", t_rev["revision_refs"]["1"]["commit"]).decode().splitlines())
+                self.assertFalse(any(p.startswith(".agent-team") for p in r1_files))
+                self.assertIn("tracked.py", r1_files)
+
+    def test_checkpoint_unborn_head_and_linked_worktree(self) -> None:
+        # Unborn HEAD repo with zero commits.
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(self.root), check=True, capture_output=True)
+        (self.root / "first.py").write_text("hello\n", encoding="utf-8")
+        self.run_cli("init", "--project", "Unborn")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Unborn", "--type", "bug", "--arch-required", "false")
+        cp = self.run_json("checkpoint", "TKT-001")
+        self.assertIsNone(cp["head_sha"])
+        diff_out = self.run_cli("diff", "TKT-001").stdout
+        self.assertIn("first.py", diff_out)
+        self.assertIn("+hello", diff_out)
+
+        # Linked git worktree (.git is a file).
+        self._commit_file(self.root, "base.py", "base\n", "initial")
+        with tempfile.TemporaryDirectory() as wt_tmp:
+            wt_path = Path(wt_tmp) / "wt"
+            subprocess.run(["git", "worktree", "add", "-b", "wt-branch", str(wt_path)], cwd=str(self.root), check=True, capture_output=True)
+            self.assertTrue((wt_path / ".git").is_file())
+            (wt_path / "wt_file.py").write_text("from worktree\n", encoding="utf-8")
+            self.run_cli("ticket", "create", "--actor", "pm", "--title", "WT", "--type", "bug", "--arch-required", "false")
+            self.run_cli("ticket", "update", "--actor", "pm", "TKT-002", "--worktree-path", str(wt_path))
+            cp_wt = self.run_json("checkpoint", "TKT-002")
+            self.assertEqual(Path(cp_wt["worktree"]).resolve(), wt_path.resolve())
+            self.assertIn("wt_file.py", self.run_cli("diff", "TKT-002").stdout)
+            rw_wt = self.run_json("rewind", "TKT-002", "--to", "r0", "--dry-run")
+            self.assertEqual(Path(rw_wt["worktree"]).resolve(), wt_path.resolve())
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=str(self.root), check=True, capture_output=True)
+
+    def test_diff_defaults_stat_max_bytes_redaction_and_ratchet_compat(self) -> None:
+        self._init_git_repo(self.root)
+        self.run_cli("init", "--project", "DiffTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Diff", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+
+        # r1 snapshot
+        (self.root / "tracked.py").write_text("line1\n", encoding="utf-8")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+        # Single-checkpoint diff falls back to to^1..to.
+        single_diff = self.run_cli("diff", "TKT-001").stdout
+        self.assertIn("+line1", single_diff)
+
+        # r2 snapshot with secret + ANSI text + larger change.
+        self.run_cli("review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "request_changes", "--summary", "need line2")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        tok = self._fake_tokens()
+        fake_key = tok["openai_bare"]
+        (self.root / "tracked.py").write_text(f"line1\nline2\nKEY=\x1b[31m{fake_key}\x1b[0m\n" + ("x" * 600) + "\n", encoding="utf-8")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+
+        d_default = self.run_cli("diff", "TKT-001").stdout
+        d_labels = self.run_cli("diff", "TKT-001", "--from", "r1", "--to", "r2").stdout
+        d_nums = self.run_cli("diff", "TKT-001", "--from", "1", "--to", "2").stdout
+        self.assertEqual(d_default, d_labels)
+        self.assertEqual(d_default, d_nums)
+        self.assertIn("+line2", d_default)
+        self.assertNotIn(fake_key, d_default)
+        self.assertIn("[REDACTED:openai_api_key]", d_default)
+        self.assertNotIn("\x1b[", d_default)
+
+        stat_out = self.run_cli("diff", "TKT-001", "--stat").stdout
+        self.assertIn("tracked.py", stat_out)
+        self.assertEqual(self.run_cli("diff", "TKT-001", "--from", "r1", "--to", "r1").stdout, "")
+        self.assertEqual(self.run_cli("diff", "TKT-001", "--from", "r2", "--to", "r1", expect_ok=False).returncode, 2)
+        self.assertEqual(self.run_cli("diff", "TKT-001", "--max-bytes", "255", expect_ok=False).returncode, 2)
+
+        capped = self.run_cli("diff", "TKT-001", "--max-bytes", "256").stdout
+        self.assertLessEqual(len(capped.encode("utf-8")), 256)
+        self.assertIn("[truncated:", capped)
+
+        # Compatible with TKT-008 review submit --diff-range.
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "TKT-001", "--verdict", "approve",
+            "--base-revision", "1", "--diff-range", "refs/agent-team/TKT-001/r1..refs/agent-team/TKT-001/r2",
+            "--summary", "ratchet ok",
+        )
+
+    def test_rewind_dry_run_four_buckets_readonly_and_guards(self) -> None:
+        self._init_git_repo(self.root)
+        for name in ("keep.py", "mod.py", "restore_me.py", "collide.py"):
+            self._commit_file(self.root, name, f"{name}-v1\n", f"add {name}")
+        self.run_cli("init", "--project", "RewindTest")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Rewind", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")  # r1
+
+        # Create all 4 buckets relative to r1.
+        (self.root / "mod.py").write_text("mod.py-v2\n", encoding="utf-8")
+        subprocess.run(["git", "rm", "-q", "restore_me.py"], cwd=str(self.root), check=True)
+        self._commit_file(self.root, "delete_me.py", "new tracked\n", "add delete_me")
+        subprocess.run(["git", "rm", "-q", "collide.py"], cwd=str(self.root), check=True)
+        (self.root / "collide.py").write_text("untracked-collision\n", encoding="utf-8")
+        (self.root / "extra_untracked.py").write_text("preserve me\n", encoding="utf-8")
+
+        board_path = self._board_path()
+        before_board = self._snapshot(board_path)
+        before_index = (self.root / ".git" / "index").read_bytes()
+        before_status = self._git_capture(self.root, "status", "--porcelain")
+
+        # Non-dry-run refused with exit 2 and zero mutations.
+        proc = self.run_cli("rewind", "TKT-001", "--to", "r1", expect_ok=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--dry-run", proc.stderr)
+        self.assertEqual(self._snapshot(board_path), before_board)
+
+        rw = self.run_json("rewind", "TKT-001", "--to", "r1", "--dry-run")
+        self.assertTrue(rw["dry_run"])
+        self.assertFalse(rw["mutated"])
+        self.assertEqual(rw["added"], ["restore_me.py"])
+        self.assertEqual(rw["modified"], ["collide.py", "mod.py"])
+        self.assertEqual(rw["deleted"], ["delete_me.py"])
+        self.assertEqual(rw["untracked_preserved"], ["extra_untracked.py"])
+
+        rw_text = self.run_cli("rewind", "TKT-001", "--to", "r1", "--dry-run").stdout
+        for label in ("DRY RUN", "Added", "Modified", "Deleted", "Untracked (preserved)"):
+            self.assertIn(label, rw_text)
+
+        self.assertEqual(self._snapshot(board_path), before_board)
+        self.assertEqual((self.root / ".git" / "index").read_bytes(), before_index)
+        self.assertEqual(self._git_capture(self.root, "status", "--porcelain"), before_status)
+
+    def test_checkpoint_option_injection_audit_degradation_and_legacy(self) -> None:
+        self._init_git_repo(self.root)
+        self.run_cli("init", "--project", "CPGuards")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Guards", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review")
+
+        # Option injection via CLI flags.
+        for args in (
+            ("diff", "TKT-001", "--from=-stat"),
+            ("diff", "TKT-001", "--to=--all"),
+            ("diff", "TKT-001", "--from=a..b"),
+        ):
+            self.assertEqual(self.run_cli(*args, expect_ok=False).returncode, 2)
+
+        # Hand-edited malicious revision_refs rejected by diff/rewind and flagged by offline audit.
+        board_path = self._board_path()
+        injected = self.root / "pwn.txt"
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        board["tickets"][0]["revision_refs"]["1"]["commit"] = f"--output={injected}"
+        board["tickets"][0]["revision_refs"]["1"]["ref"] = "refs/heads/main"
+        self._write_board_json(board)
+        self.assertEqual(self.run_cli("diff", "TKT-001", expect_ok=False).returncode, 2)
+        self.assertEqual(self.run_cli("rewind", "TKT-001", "--to", "r1", "--dry-run", expect_ok=False).returncode, 2)
+        self.assertFalse(injected.exists())
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("revision_refs['1'].commit" in e for e in report["errors"]))
+        self.assertTrue(any("revision_refs['1'].ref" in e for e in report["errors"]))
+
+        # Structural revision_refs errors & warnings.
+        board["tickets"][0]["revision_refs"] = {
+            "bad": {},
+            "5": {"ref": "refs/agent-team/TKT-001/r5", "commit": "a" * 40, "tree": "b" * 64, "at": "not-a-ts", "worktree": ""},
+        }
+        self._write_board_json(board)
+        report = json.loads(self.run_cli("audit", "--json", expect_ok=False).stdout)
+        self.assertTrue(any("revision_refs key 'bad'" in e for e in report["errors"]))
+        self.assertTrue(any("SHA length mismatch" in e for e in report["errors"]))
+        self.assertTrue(any("exceeds current code_revision" in w for w in report["warnings"]))
+        self.assertTrue(any("not a valid ISO-8601 timestamp" in w for w in report["warnings"]))
+
+        # Graceful degradation: no-git (PATH=""), non-repo, and bare repo.
+        with tempfile.TemporaryDirectory() as nogit_dir:
+            ng = Path(nogit_dir)
+            subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "init"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "ticket", "create", "--actor", "pm", "--title", "NG", "--type", "bug", "--arch-required", "false", "--ac", "ok"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress"], check=True, capture_output=True)
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("WARNING: skipped git checkpoint", proc.stderr)
+            self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "checkpoint", "TKT-001"], capture_output=True).returncode, 2)
+
+            env_no_path = {k: v for k, v in os.environ.items() if k != "PATH"}
+            env_no_path["PATH"] = ""
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(ng), "checkpoint", "TKT-001"], capture_output=True, text=True, env=env_no_path)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("git_not_found", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as bare_dir:
+            bare = Path(bare_dir)
+            subprocess.run(["git", "init", "--bare"], cwd=str(bare), check=True, capture_output=True)
+            subprocess.run([sys.executable, str(SCRIPT), "--root", str(bare), "init"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(SCRIPT), "--root", str(bare), "ticket", "create", "--actor", "pm", "--title", "Bare", "--type", "bug", "--arch-required", "false"], check=True, capture_output=True)
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(bare), "checkpoint", "TKT-001"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("bare_repo", proc.stderr)
+
+
+FROZEN_1_0_BOARD = {
+    "schema_version": "1.0",
+    "project": "Legacy10",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T02:00:00Z",
+    "config": {"max_cycles": 3},
+    "counters": {"ticket": 1, "request": 0, "adr": 0, "review": 0, "qa": 0, "message": 0},
+    "tickets": [
+        {
+            "id": "TKT-001", "title": "Legacy ticket", "type": "bug", "priority": "P1", "status": "in_review",
+            "description": "Frozen 1.0 record without any 1.1 keys.",
+            "acceptance_criteria": [{"text": "Works", "verified": False}],
+            "arch_required": False, "requires_code": True, "blocked_by": [], "adr_ids": [],
+            "source_request_ids": [], "requested_by": "pm", "owner": "code-reviewer", "code_revision": 1,
+            "review_cycles": 0, "qa_cycles": 0, "escalation_required": False,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T02:00:00Z",
+            "history": [
+                {"timestamp": "2026-01-01T00:00:00Z", "actor": "pm", "event": "created", "status": "ready", "note": ""},
+                {"timestamp": "2026-01-01T01:00:00Z", "actor": "developer", "event": "transition", "from": "ready",
+                 "status": "in_progress", "code_revision": 0, "note": ""},
+                {"timestamp": "2026-01-01T02:00:00Z", "actor": "developer", "event": "transition", "from": "in_progress",
+                 "status": "in_review", "code_revision": 1, "note": ""},
+            ],
+        }
+    ],
+    "requests": [],
+    "adrs": [],
+    "reviews": [],
+    "qa_runs": [],
+    "messages": [],
+}
+
+FROZEN_1_1_BOARD = {
+    "schema_version": "1.1",
+    "project": "Schema11",
+    "created_at": "2026-12-26T09:00:00Z",
+    "updated_at": "2026-12-26T12:00:00Z",
+    "config": {
+        "max_cycles": 3,
+        "routing": {
+            "coordinator": "inherit",
+            "pm": "flash_lite",
+            "architect": "pro",
+            "developer": "inherit",
+            "code-reviewer": "pro",
+            "qa": "flash",
+        },
+        "approval_gates": {
+            "pause": ["schema_migration", "auth_permissions", "breaking_api", "push_to_main", "release_tag"],
+            "auto": ["unit_tests", "docs", "chore"],
+        },
+    },
+    "counters": {"ticket": 1, "request": 0, "adr": 1, "review": 1, "qa": 0, "message": 0},
+    "tickets": [
+        {
+            "id": "TKT-001", "title": "Full 1.1 ticket", "type": "feature", "priority": "P1", "status": "in_review",
+            "description": "Frozen 1.1 record containing every additive field.",
+            "acceptance_criteria": [{"text": "All 1.1 keys decode cleanly", "verified": False}],
+            "arch_required": True, "requires_code": True, "blocked_by": [], "adr_ids": ["ADR-001"],
+            "source_request_ids": [], "requested_by": "user", "owner": "code-reviewer",
+            "branch": "feat/schema-1-1", "base_commit": "0123456789abcdef",
+            "code_revision": 2, "review_cycles": 1, "qa_cycles": 0, "escalation_required": False,
+            "failed_attempts": [
+                {"at": "2026-12-26T10:00:00Z", "actor": "developer", "revision": 1, "summary": "First attempt missed edge case."}
+            ],
+            "gates": ["schema_migration", "unit_tests"],
+            "gate_approvals": [
+                {"gate": "schema_migration", "at": "2026-12-26T11:00:00Z", "actor": "user"}
+            ],
+            "created_at": "2026-12-26T09:00:00Z", "updated_at": "2026-12-26T12:00:00Z",
+            "history": [
+                {"timestamp": "2026-12-26T09:00:00Z", "actor": "pm", "event": "created", "status": "arch_review", "note": ""},
+                {"timestamp": "2026-12-26T10:00:00Z", "actor": "developer", "event": "transition", "from": "ready",
+                 "status": "in_progress", "code_revision": 0, "note": ""},
+                {"timestamp": "2026-12-26T11:30:00Z", "actor": "developer", "event": "transition", "from": "in_progress",
+                 "status": "in_review", "code_revision": 2, "note": ""},
+            ],
+        }
+    ],
+    "requests": [],
+    "adrs": [
+        {
+            "id": "ADR-001", "title": "Schema 1.1", "status": "accepted", "author": "architect",
+            "summary": "Additive 1.1 fields.", "file": ".agent-team/specs/ADR-001.md", "ticket_ids": ["TKT-001"],
+            "created_at": "2026-12-26T09:10:00Z", "updated_at": "2026-12-26T09:10:00Z",
+        }
+    ],
+    "reviews": [
+        {
+            "id": "REV-001", "ticket_id": "TKT-001", "code_revision": 2,
+            "actor": "code-reviewer", "recorded_by": "coordinator", "verdict": "request_changes",
+            "summary": "Incremental check.", "findings": [{"severity": "MAJOR", "location": "a.py:1", "message": "Check null"}],
+            "files_reviewed": ["a.py"], "timestamp": "2026-12-26T11:45:00Z",
+            "base_revision": 1, "diff_range": "abc123..def456",
+        }
+    ],
+    "qa_runs": [],
+    "messages": [],
+}
 
 
 if __name__ == "__main__":
