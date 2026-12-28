@@ -74,6 +74,7 @@ public struct WorkflowInsightsReport: Codable, Equatable, Sendable {
     public let byProvider: [ProviderInsight]
     public let byProject: [ProjectInsight]
     public let recommendations: [String]
+    public let usage: UsageQuotaReport?
 
     public init(
         windowDays: Int?,
@@ -94,7 +95,8 @@ public struct WorkflowInsightsReport: Codable, Equatable, Sendable {
         peakConcurrentSessions: Int,
         byProvider: [ProviderInsight],
         byProject: [ProjectInsight],
-        recommendations: [String]
+        recommendations: [String],
+        usage: UsageQuotaReport? = nil
     ) {
         self.windowDays = windowDays
         self.totalSessions = totalSessions
@@ -115,6 +117,65 @@ public struct WorkflowInsightsReport: Codable, Equatable, Sendable {
         self.byProvider = byProvider
         self.byProject = byProject
         self.recommendations = recommendations
+        self.usage = usage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowDays, totalSessions, totalEvents, totalTurnsCompleted
+        case verifiedTestPasses, verifiedTestFailures, verifiedBuildPasses, verifiedBuildFailures
+        case unverifiedTurnsCompleted, approvalRequestsCount, resolvedApprovalsCount
+        case totalApprovalWaitSeconds, averageApprovalWaitSeconds, maxApprovalWaitSeconds
+        case detectedThrashLoops, peakConcurrentSessions
+        case byProvider, byProject, recommendations, usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windowDays = try c.decodeIfPresent(Int.self, forKey: .windowDays)
+        totalSessions = try c.decode(Int.self, forKey: .totalSessions)
+        totalEvents = try c.decode(Int.self, forKey: .totalEvents)
+        totalTurnsCompleted = try c.decode(Int.self, forKey: .totalTurnsCompleted)
+        verifiedTestPasses = try c.decode(Int.self, forKey: .verifiedTestPasses)
+        verifiedTestFailures = try c.decode(Int.self, forKey: .verifiedTestFailures)
+        verifiedBuildPasses = try c.decode(Int.self, forKey: .verifiedBuildPasses)
+        verifiedBuildFailures = try c.decode(Int.self, forKey: .verifiedBuildFailures)
+        unverifiedTurnsCompleted = try c.decode(Int.self, forKey: .unverifiedTurnsCompleted)
+        approvalRequestsCount = try c.decode(Int.self, forKey: .approvalRequestsCount)
+        resolvedApprovalsCount = try c.decode(Int.self, forKey: .resolvedApprovalsCount)
+        totalApprovalWaitSeconds = try c.decode(Double.self, forKey: .totalApprovalWaitSeconds)
+        averageApprovalWaitSeconds = try c.decode(Double.self, forKey: .averageApprovalWaitSeconds)
+        maxApprovalWaitSeconds = try c.decode(Double.self, forKey: .maxApprovalWaitSeconds)
+        detectedThrashLoops = try c.decode(Int.self, forKey: .detectedThrashLoops)
+        peakConcurrentSessions = try c.decode(Int.self, forKey: .peakConcurrentSessions)
+        byProvider = try c.decode([ProviderInsight].self, forKey: .byProvider)
+        byProject = try c.decode([ProjectInsight].self, forKey: .byProject)
+        recommendations = try c.decode([String].self, forKey: .recommendations)
+        usage = try c.decodeIfPresent(UsageQuotaReport.self, forKey: .usage)
+    }
+
+    public func withUsage(_ usage: UsageQuotaReport?) -> WorkflowInsightsReport {
+        WorkflowInsightsReport(
+            windowDays: windowDays,
+            totalSessions: totalSessions,
+            totalEvents: totalEvents,
+            totalTurnsCompleted: totalTurnsCompleted,
+            verifiedTestPasses: verifiedTestPasses,
+            verifiedTestFailures: verifiedTestFailures,
+            verifiedBuildPasses: verifiedBuildPasses,
+            verifiedBuildFailures: verifiedBuildFailures,
+            unverifiedTurnsCompleted: unverifiedTurnsCompleted,
+            approvalRequestsCount: approvalRequestsCount,
+            resolvedApprovalsCount: resolvedApprovalsCount,
+            totalApprovalWaitSeconds: totalApprovalWaitSeconds,
+            averageApprovalWaitSeconds: averageApprovalWaitSeconds,
+            maxApprovalWaitSeconds: maxApprovalWaitSeconds,
+            detectedThrashLoops: detectedThrashLoops,
+            peakConcurrentSessions: peakConcurrentSessions,
+            byProvider: byProvider,
+            byProject: byProject,
+            recommendations: recommendations,
+            usage: usage
+        )
     }
 }
 

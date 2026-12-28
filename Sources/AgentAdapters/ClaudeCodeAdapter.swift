@@ -31,6 +31,8 @@ public struct ClaudeCodeAdapter: AgentAdapter {
         let commandCategory = PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: rawCommand)
             ?? SafeJSONObject.stringValue(in: dict, keys: ["command_category"])
 
+        let usage = SafeJSONObject.extractUsageMetrics(from: dict)
+
         let normalizedEvent = rawEvent.lowercased()
         switch normalizedEvent {
         case "sessionstart", "session_start":
@@ -39,7 +41,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: isResume ? .sessionResume : .sessionStart,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "pretooluse", "pre_tool_use":
@@ -49,7 +51,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .toolStarted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                activityHint: hint, editedFileCount: editedCount, context: context
+                activityHint: hint, editedFileCount: editedCount, usage: usage, context: context
             )
 
         case "posttooluse", "post_tool_use", "posttoolusefailure", "post_tool_use_failure":
@@ -74,7 +76,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .toolFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                verifiedOutcome: outcome, editedFileCount: editedCount, context: context
+                verifiedOutcome: outcome, editedFileCount: editedCount, usage: usage, context: context
             )
 
         case "permissionrequest", "permission_request":
@@ -86,7 +88,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
                 requestId: requestId, requestLabel: label, requestUnmatched: unmatched,
-                context: context
+                usage: usage, context: context
             )
 
         case "notification":
@@ -101,7 +103,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                     requestId: requestId,
                     requestLabel: unmatched ? "Needs checking" : "Awaiting approval",
                     requestUnmatched: unmatched,
-                    context: context
+                    usage: usage, context: context
                 )
             }
             if notifType == "idle_prompt" {
@@ -109,14 +111,14 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                     kind: .turnCompleted,
                     eventId: eventId, sessionId: sessionId, launchId: launchId,
                     cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                    context: context
+                    usage: usage, context: context
                 )
             }
             return makeEvent(
                 kind: .activity,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
 
         case "approvalresolved", "approval_resolved", "permission_resolved":
@@ -125,7 +127,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .approvalResolved,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                requestId: requestId, context: context
+                requestId: requestId, usage: usage, context: context
             )
 
         case "stop", "turn_completed":
@@ -133,7 +135,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .turnCompleted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "subagentstart", "subagent_start":
@@ -141,7 +143,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .subagentStarted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "subagentstop", "subagent_stop":
@@ -149,7 +151,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .subagentFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "precompact", "pre_compact":
@@ -157,7 +159,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .contextCompacted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "sessionend", "session_end":
@@ -165,7 +167,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .sessionEnded,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         default:
@@ -173,7 +175,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 kind: .activity,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
         }
     }
@@ -214,6 +216,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
         requestUnmatched: Bool = false,
         verifiedOutcome: VerifiedOutcome? = nil,
         editedFileCount: Int? = nil,
+        usage: SessionUsageMetrics? = nil,
         context: HookLaunchContext
     ) -> SessionEvent {
         SessionEvent(
@@ -235,7 +238,8 @@ public struct ClaudeCodeAdapter: AgentAdapter {
             requestLabel: requestLabel,
             requestUnmatched: requestUnmatched,
             verifiedOutcome: verifiedOutcome,
-            editedFileCount: editedFileCount
+            editedFileCount: editedFileCount,
+            usage: usage
         )
     }
 }

@@ -45,6 +45,8 @@ public struct AntigravityAdapter: AgentAdapter {
         let commandCategory = PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: rawCommand)
             ?? SafeJSONObject.stringValue(in: dict, keys: ["commandCategory", "command_category"])
 
+        let usage = SafeJSONObject.extractUsageMetrics(from: dict)
+
         let normalized = rawEvent.lowercased()
         switch normalized {
         case "sessionstart", "session_start":
@@ -52,7 +54,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .sessionStart,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                context: context
+                usage: usage, context: context
             )
 
         case "preinvocation", "pre_invocation":
@@ -60,7 +62,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .activity,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
 
         case "pretooluse", "pre_tool_use":
@@ -74,14 +76,14 @@ public struct AntigravityAdapter: AgentAdapter {
                     requestId: toolId,
                     requestLabel: "Awaiting input",
                     requestUnmatched: toolId == nil,
-                    context: context
+                    usage: usage, context: context
                 )
             }
             return makeEvent(
                 kind: .toolStarted,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                activityHint: hint, editedFileCount: editedCount, context: context
+                activityHint: hint, editedFileCount: editedCount, usage: usage, context: context
             )
 
         case "posttooluse", "post_tool_use":
@@ -90,7 +92,7 @@ public struct AntigravityAdapter: AgentAdapter {
                     kind: .approvalResolved,
                     eventId: eventId, sessionId: conversationId, launchId: launchId,
                     cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                    requestId: toolId, context: context
+                    requestId: toolId, usage: usage, context: context
                 )
             }
             let errorText = SafeJSONObject.stringValue(in: dict, keys: ["error"])
@@ -105,7 +107,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .toolFinished,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                verifiedOutcome: outcome, context: context
+                verifiedOutcome: outcome, usage: usage, context: context
             )
 
         case "postinvocation", "post_invocation":
@@ -113,7 +115,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .activity,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
 
         case "stop":
@@ -123,14 +125,14 @@ public struct AntigravityAdapter: AgentAdapter {
                     kind: .toolFinished,
                     eventId: eventId, sessionId: conversationId, launchId: launchId,
                     cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                    verifiedOutcome: .cancelled, context: context
+                    verifiedOutcome: .cancelled, usage: usage, context: context
                 )
             }
             return makeEvent(
                 kind: .turnCompleted,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                context: context
+                usage: usage, context: context
             )
 
         case "sessionend", "session_end":
@@ -138,7 +140,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .sessionEnded,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                context: context
+                usage: usage, context: context
             )
 
         default:
@@ -146,7 +148,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 kind: .activity,
                 eventId: eventId, sessionId: conversationId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, hostApp: inferredApp,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
         }
     }
@@ -194,6 +196,7 @@ public struct AntigravityAdapter: AgentAdapter {
         requestUnmatched: Bool = false,
         verifiedOutcome: VerifiedOutcome? = nil,
         editedFileCount: Int? = nil,
+        usage: SessionUsageMetrics? = nil,
         context: HookLaunchContext
     ) -> SessionEvent {
         SessionEvent(
@@ -214,7 +217,8 @@ public struct AntigravityAdapter: AgentAdapter {
             requestLabel: requestLabel,
             requestUnmatched: requestUnmatched,
             verifiedOutcome: verifiedOutcome,
-            editedFileCount: editedFileCount
+            editedFileCount: editedFileCount,
+            usage: usage
         )
     }
 }

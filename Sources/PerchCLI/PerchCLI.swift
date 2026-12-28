@@ -34,6 +34,7 @@ public struct PerchCLI: Sendable {
     private let focusCoordinator: FocusCoordinator
     private let artPackLoader: ArtPackLoader
     private let gitInspector: any GitDiffInspecting
+    private let worktreeManager: any GitWorktreeManaging
     private let isStdoutTTY: Bool
     private let environment: [String: String]
 
@@ -45,6 +46,7 @@ public struct PerchCLI: Sendable {
         focusCoordinator: FocusCoordinator? = nil,
         artPackLoader: ArtPackLoader = ArtPackLoader(),
         gitInspector: any GitDiffInspecting = SystemGitInspector(),
+        worktreeManager: any GitWorktreeManaging = SystemWorktreeManager(),
         isStdoutTTY: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
@@ -66,6 +68,7 @@ public struct PerchCLI: Sendable {
         )
         self.artPackLoader = artPackLoader
         self.gitInspector = gitInspector
+        self.worktreeManager = worktreeManager
         self.isStdoutTTY = isStdoutTTY
         self.environment = environment
     }
@@ -107,6 +110,8 @@ public struct PerchCLI: Sendable {
             return await runNext(args: Array(args.dropFirst()), useColor: useColor)
         case "insights":
             return runInsights(args: Array(args.dropFirst()), useColor: useColor)
+        case "worktree":
+            return runWorktree(args: Array(args.dropFirst()), useColor: useColor)
         case "handoff":
             return await runHandoff(args: Array(args.dropFirst()))
         case "label":
@@ -1221,6 +1226,8 @@ public struct PerchCLI: Sendable {
     private func runInsights(args: [String], useColor: Bool) -> CLIResult {
         var jsonOutput = false
         var days: Int?
+        var includeUsage = false
+        var selectedWindow: UsageWindow?
         var i = 0
 
         while i < args.count {
@@ -1235,12 +1242,28 @@ public struct PerchCLI: Sendable {
                 }
                 days = parsed
                 i += 2
+            case "--usage":
+                includeUsage = true
+                i += 1
+            case "--window":
+                guard i + 1 < args.count, let parsed = UsageWindow(rawValue: args[i + 1]) else {
+                    return CLIResult(exitCode: 2, stderr: "perch insights: --window requires '24h' or '7d'.\n")
+                }
+                selectedWindow = parsed
+                i += 2
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch insights [--days N] [--json]
+                Usage: perch insights [--days N] [--usage] [--window 24h|7d] [--json]
 
                 Analyze local, privacy-safe hook telemetry to highlight approval wait times,
                 test/build thrash loops, unverified edits, and concurrent utilization.
+
+                Options:
+                  --days N           Limit workflow insights to the last N days
+                  --usage            Opt in to local-only usage & quota headroom readout (zero-network)
+                  --window 24h|7d    Select usage readout window (requires --usage; default: 24h)
+                  --json             Emit machine-readable JSON
+                  -h, --help         Show this help message
 
                 """)
             default:
@@ -1248,22 +1271,40 @@ public struct PerchCLI: Sendable {
             }
         }
 
-        let since = days.map { Date().addingTimeInterval(-Double($0) * 86400.0) }
+        if selectedWindow != nil && !includeUsage {
+            return CLIResult(exitCode: 2, stderr: "perch insights: --window requires --usage (opt-in).\n")
+        }
+
+        let now = Date()
+        let since = days.map { now.addingTimeInterval(-Double($0) * 86400.0) }
         let events = journal.loadEvents()
-        let report = WorkflowInsightsAnalyzer.analyze(events: events, since: since, windowDays: days)
+        let baseReport = WorkflowInsightsAnalyzer.analyze(events: events, since: since, windowDays: days)
+
+        let usageReport: UsageQuotaReport? = includeUsage
+            ? UsageQuotaAnalyzer.analyze(events: events, now: now, config: UsageQuotaConfig(enabled: true))
+            : nil
+        let report = includeUsage ? baseReport.withUsage(usageReport) : baseReport
 
         if jsonOutput {
             return CLIResult(exitCode: 0, stdout: encodeJSON(report) + "\n")
         }
 
         if report.totalEvents == 0 {
-            return CLIResult(exitCode: 0, stdout: """
+            let emptyHeader = """
             Pixel Perch Insights — No events recorded yet
 
             Connect an agent (`perch connect`) and start a session to measure approval wait times,
             test-loop hot spots, and verification rates locally without storing any prompts.
-
-            """)
+            """
+            if let usageReport {
+                let usageLines = formatUsageQuotaLines(
+                    report: usageReport,
+                    window: selectedWindow ?? .hours24,
+                    useColor: useColor
+                )
+                return CLIResult(exitCode: 0, stdout: emptyHeader + "\n\n" + usageLines.joined(separator: "\n") + "\n")
+            }
+            return CLIResult(exitCode: 0, stdout: emptyHeader + "\n\n")
         }
 
         var lines: [String] = []
@@ -1299,6 +1340,366 @@ public struct PerchCLI: Sendable {
             lines.append("  • \(rec)")
         }
 
+        if let usageReport {
+            lines.append("")
+            lines.append(contentsOf: formatUsageQuotaLines(
+                report: usageReport,
+                window: selectedWindow ?? .hours24,
+                useColor: useColor
+            ))
+        }
+
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func formatUsageQuotaLines(
+        report: UsageQuotaReport,
+        window: UsageWindow,
+        useColor: Bool
+    ) -> [String] {
+        let active = report.rollup(for: window)
+        var lines: [String] = []
+        lines.append(style("Local Usage & Quota Headroom (\(window.rawValue) · Zero-Network):", bold: true, color: useColor))
+        lines.append("  Status:            \(active.warningLevel.rawValue.uppercased()) — \(report.statusMessage)")
+        lines.append("  Active burn:       \(formatSeconds(active.activeBurnSeconds)) · Wait: \(formatSeconds(active.totalWaitSeconds)) (approval \(formatSeconds(active.approvalWaitSeconds)), rate-limit \(formatSeconds(active.rateLimitWaitSeconds)))")
+        lines.append("  24h / 7d summary:  24h burn \(formatSeconds(report.last24h.activeBurnSeconds)) / wait \(formatSeconds(report.last24h.totalWaitSeconds)) · 7d burn \(formatSeconds(report.last7d.activeBurnSeconds)) / wait \(formatSeconds(report.last7d.totalWaitSeconds))")
+
+        if active.hasReportedTokenData {
+            let inStr = active.totalInputTokens.map { "\($0)" } ?? "—"
+            let outStr = active.totalOutputTokens.map { "\($0)" } ?? "—"
+            let cacheStr = active.totalCacheReadTokens.map { "\($0)" } ?? "—"
+            lines.append("  Reported tokens:   in \(inStr) / out \(outStr) / cache \(cacheStr)")
+        } else {
+            lines.append("  Reported tokens:   unavailable — not reported by local hooks")
+        }
+
+        let quotaStr: String
+        if let latest = active.latestQuotaPercentRemaining {
+            let lowNote = active.lowestQuotaPercentRemaining.map { " (lowest \(String(format: "%.1f", $0))%)" } ?? ""
+            quotaStr = "\(String(format: "%.1f", latest))% remaining\(lowNote)"
+        } else {
+            quotaStr = "unavailable"
+        }
+        lines.append("  Rate limits/quota: \(plural(active.totalRateLimitHits, "rate-limit hit")) · quota \(quotaStr)")
+
+        if !active.byProvider.isEmpty {
+            lines.append("  By Provider:")
+            for p in active.byProvider {
+                let tokenNote = p.totalReportedTokens.map { ", \($0) tok" } ?? ""
+                let quotaNote = p.latestQuotaPercentRemaining.map { ", \(String(format: "%.0f", $0))% left" } ?? ""
+                lines.append("    • \(p.provider.displayName) [\(p.warningLevel.rawValue.uppercased())]: burn \(formatSeconds(p.activeBurnSeconds)), wait \(formatSeconds(p.totalWaitSeconds)), \(plural(p.rateLimitHits, "rate limit"))\(tokenNote)\(quotaNote)")
+            }
+        }
+
+        if !active.bySession.isEmpty {
+            lines.append("  Top Sessions:")
+            for s in active.bySession.prefix(5) {
+                lines.append("    • \(s.projectName) (\(s.provider.displayName)): burn \(formatSeconds(s.activeBurnSeconds)), wait \(formatSeconds(s.totalWaitSeconds)), \(plural(s.eventCount, "event"))")
+            }
+        }
+
+        return lines
+    }
+
+    // MARK: - worktree
+
+    private func runWorktree(args: [String], useColor: Bool) -> CLIResult {
+        guard let subcommand = args.first else {
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree: missing subcommand (expected inspect, promote, or prune-merged).\nRun `perch worktree --help`.\n"
+            )
+        }
+
+        switch subcommand {
+        case "-h", "--help":
+            return CLIResult(exitCode: 0, stdout: """
+            Usage:
+              perch worktree inspect [path] [--branch <name>] [--dest <path>] [--json]
+              perch worktree promote [path] [--branch <name>] [--dest <path>] [--json]
+              perch worktree prune-merged [path] [--base <branch>] [--dry-run | --apply] [--json]
+
+            Safely inspect a Git checkout, promote a clean repo to an isolated sibling worktree,
+            or prune merged clean worktrees (dry-run by default; never force-deletes or deletes branches).
+
+            """)
+        case "inspect":
+            return runWorktreeInspect(args: Array(args.dropFirst()), useColor: useColor)
+        case "promote":
+            return runWorktreePromote(args: Array(args.dropFirst()), useColor: useColor)
+        case "prune-merged":
+            return runWorktreePruneMerged(args: Array(args.dropFirst()), useColor: useColor)
+        default:
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree: unknown subcommand '\(subcommand)'. Expected inspect, promote, or prune-merged.\n"
+            )
+        }
+    }
+
+    private func runWorktreeInspect(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var explicitBranch: String?
+        var explicitDest: String?
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--branch":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: missing value for --branch.\n")
+                }
+                explicitBranch = args[i + 1]
+                i += 2
+            case "--dest":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: missing value for --dest.\n")
+                }
+                explicitDest = args[i + 1]
+                i += 2
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree inspect [path] [--branch <name>] [--dest <path>] [--json]
+
+                Inspect Git checkout cleanliness, HEAD state, and deterministic sibling worktree proposal.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let inspection = worktreeManager.inspect(
+            path: resolvedPath,
+            explicitBranch: explicitBranch,
+            explicitDestinationPath: explicitDest
+        )
+
+        let exitCode: Int32 = (inspection.refusalReason == .notAGitRepository) ? 2 : 0
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(inspection) + "\n")
+        }
+
+        if inspection.refusalReason == .notAGitRepository {
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree inspect: \(inspection.refusalDetail ?? "not a Git repository.")\n"
+            )
+        }
+
+        var lines: [String] = []
+        lines.append(style("Git Worktree Inspection", bold: true, color: useColor))
+        lines.append("  Repo root:       \(inspection.repoRoot)")
+        lines.append("  Current branch:  \(inspection.currentBranch ?? (inspection.isUnbornHead ? "(unborn HEAD)" : "(detached HEAD)"))")
+        lines.append("  Working tree:    \(inspection.isDirty ? "dirty" : "clean")")
+        lines.append("  Can promote:     \(inspection.canPromote ? "yes" : "no")")
+        if !inspection.proposedBranch.isEmpty {
+            lines.append("  Proposed branch: \(inspection.proposedBranch)\(inspection.branchCollision ? " (collision)" : "")")
+        }
+        if !inspection.proposedPath.isEmpty {
+            lines.append("  Proposed path:   \(inspection.proposedPath)\(inspection.pathCollision ? " (collision)" : "")")
+        }
+        if let reason = inspection.refusalReason {
+            lines.append("  Refusal:         \(reason.rawValue) — \(inspection.refusalDetail ?? "")")
+        }
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func runWorktreePromote(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var explicitBranch: String?
+        var explicitDest: String?
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--branch":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: missing value for --branch.\n")
+                }
+                explicitBranch = args[i + 1]
+                i += 2
+            case "--dest":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: missing value for --dest.\n")
+                }
+                explicitDest = args[i + 1]
+                i += 2
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree promote [path] [--branch <name>] [--dest <path>] [--json]
+
+                Create an isolated sibling worktree from a clean Git checkout.
+                Refuses dirty working trees, detached/unborn HEAD, invalid names/paths, and collisions.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let result = worktreeManager.promote(
+            path: resolvedPath,
+            explicitBranch: explicitBranch,
+            explicitDestinationPath: explicitDest
+        )
+
+        let exitCode: Int32
+        if result.succeeded {
+            exitCode = 0
+        } else if result.refusalReason == .gitCommandFailed {
+            exitCode = 1
+        } else {
+            exitCode = 2
+        }
+
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(result) + "\n")
+        }
+
+        if !result.succeeded {
+            let codeTag = result.refusalReason.map { "[\($0.rawValue)] " } ?? ""
+            return CLIResult(exitCode: exitCode, stderr: "perch worktree promote: \(codeTag)\(result.message)\n")
+        }
+
+        var lines: [String] = []
+        lines.append(style("Worktree Promoted", bold: true, color: useColor))
+        if let branch = result.createdBranch {
+            lines.append("  Branch: \(branch)")
+        }
+        if let createdPath = result.createdPath {
+            lines.append("  Path:   \(createdPath)")
+        }
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func runWorktreePruneMerged(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var baseBranch: String?
+        var sawDryRun = false
+        var sawApply = false
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--base":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: missing value for --base.\n")
+                }
+                baseBranch = args[i + 1]
+                i += 2
+            case "--dry-run":
+                sawDryRun = true
+                i += 1
+            case "--apply":
+                sawApply = true
+                i += 1
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree prune-merged [path] [--base <branch>] [--dry-run | --apply] [--json]
+
+                List or remove clean non-main worktrees whose branch is merged into the base branch.
+                Runs in safe --dry-run mode by default. Pass --apply to remove eligible worktrees.
+                Never force-deletes dirty worktrees and never deletes Git branches.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        if sawDryRun && sawApply {
+            return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: cannot combine --dry-run and --apply.\n")
+        }
+
+        let dryRun = !sawApply
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let result = worktreeManager.pruneMerged(
+            path: resolvedPath,
+            baseBranch: baseBranch,
+            dryRun: dryRun
+        )
+
+        let exitCode: Int32
+        if result.succeeded {
+            exitCode = 0
+        } else if result.refusalReason == .gitCommandFailed {
+            exitCode = 1
+        } else {
+            exitCode = 2
+        }
+
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(result) + "\n")
+        }
+
+        if !result.succeeded {
+            let codeTag = result.refusalReason.map { "[\($0.rawValue)] " } ?? ""
+            return CLIResult(exitCode: exitCode, stderr: "perch worktree prune-merged: \(codeTag)\(result.message)\n")
+        }
+
+        var lines: [String] = []
+        let header = dryRun ? "Merged Worktree Cleanup (Dry Run)" : "Merged Worktree Cleanup (Applied)"
+        lines.append(style(header, bold: true, color: useColor))
+
+        let removedSet = Set(result.removedPaths)
+        for c in result.candidates {
+            let branchLabel = c.branch ?? "(detached)"
+            if removedSet.contains(c.path) {
+                lines.append("  [REMOVED]  \(c.path) (\(branchLabel))")
+            } else if c.eligibleForPrune {
+                lines.append("  [ELIGIBLE] \(c.path) (\(branchLabel)) — merged into \(c.baseBranch), clean")
+            } else {
+                let reasonTag = c.refusalReason?.rawValue ?? "skipped"
+                lines.append("  [SKIP]     \(c.path) (\(branchLabel)) — \(reasonTag): \(c.refusalDetail ?? "")")
+            }
+        }
+
+        let eligibleCount = result.candidates.filter(\.eligibleForPrune).count
+        lines.append("")
+        if dryRun && eligibleCount > 0 {
+            lines.append("Run with --apply to remove \(eligibleCount) merged clean worktree(s).")
+        } else {
+            lines.append(result.message)
+        }
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
@@ -1991,7 +2392,8 @@ public struct PerchCLI: Sendable {
           settle      Collapse a finished session without closing it
           unsettle    Resurface a settled or snoozed session immediately
           exempt      Exempt a session from auto-settle (--off to re-enable)
-          insights    Analyze local approval wait times, thrash loops, and verification rates
+          insights    Analyze local approval wait times, thrash loops, verification, and opt-in --usage
+          worktree    Safely inspect, promote, or prune merged Git worktrees (--dry-run default)
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)
           connect     Safely install user-scope hooks (--verify-before-stop, --chain for Codex)

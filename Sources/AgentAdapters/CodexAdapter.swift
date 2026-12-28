@@ -30,6 +30,8 @@ public struct CodexAdapter: AgentAdapter {
         let commandCategory = PrivacySafeClassifier.extractSafeCommandCategory(fromRawCommand: rawCommand)
             ?? SafeJSONObject.stringValue(in: dict, keys: ["command_category", "command-category"])
 
+        let usage = SafeJSONObject.extractUsageMetrics(from: dict)
+
         let normalized = rawEvent.lowercased()
         switch normalized {
         case "session-start", "session_start", "sessionstart":
@@ -39,7 +41,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: isResume ? .sessionResume : .sessionStart,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "pre-tool-use", "pre_tool_use", "pretooluse", "tool-start", "tool_started":
@@ -49,7 +51,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .toolStarted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                activityHint: hint, editedFileCount: editedCount, context: context
+                activityHint: hint, editedFileCount: editedCount, usage: usage, context: context
             )
 
         case "post-tool-use", "post_tool_use", "posttooluse", "tool-end", "tool_finished":
@@ -66,7 +68,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .toolFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                verifiedOutcome: outcome, editedFileCount: editedCount, context: context
+                verifiedOutcome: outcome, editedFileCount: editedCount, usage: usage, context: context
             )
 
         case "approval-requested", "approval_requested", "permission-request", "permission_request":
@@ -78,7 +80,7 @@ public struct CodexAdapter: AgentAdapter {
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
                 requestId: requestId, requestLabel: label, requestUnmatched: unmatched,
-                context: context
+                usage: usage, context: context
             )
 
         case "approval-resolved", "approval_resolved", "permission-resolved":
@@ -87,7 +89,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .approvalResolved,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                requestId: requestId, context: context
+                requestId: requestId, usage: usage, context: context
             )
 
         case "agent-turn-complete", "turn-complete", "turn_completed", "stop":
@@ -95,7 +97,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .turnCompleted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "subagent-start", "subagent_start":
@@ -103,7 +105,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .subagentStarted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "subagent-stop", "subagent_stop", "subagent-end":
@@ -111,7 +113,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .subagentFinished,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "context-compact", "context_compacted", "pre-compact":
@@ -119,7 +121,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .contextCompacted,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         case "session-end", "session_end", "sessionend":
@@ -127,7 +129,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .sessionEnded,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                context: context
+                usage: usage, context: context
             )
 
         default:
@@ -135,7 +137,7 @@ public struct CodexAdapter: AgentAdapter {
                 kind: .activity,
                 eventId: eventId, sessionId: sessionId, launchId: launchId,
                 cwd: cwd, turnId: turnId, toolId: toolId, subagentId: subagentId,
-                activityHint: .thinking, context: context
+                activityHint: .thinking, usage: usage, context: context
             )
         }
     }
@@ -176,6 +178,7 @@ public struct CodexAdapter: AgentAdapter {
         requestUnmatched: Bool = false,
         verifiedOutcome: VerifiedOutcome? = nil,
         editedFileCount: Int? = nil,
+        usage: SessionUsageMetrics? = nil,
         context: HookLaunchContext
     ) -> SessionEvent {
         SessionEvent(
@@ -197,7 +200,8 @@ public struct CodexAdapter: AgentAdapter {
             requestLabel: requestLabel,
             requestUnmatched: requestUnmatched,
             verifiedOutcome: verifiedOutcome,
-            editedFileCount: editedFileCount
+            editedFileCount: editedFileCount,
+            usage: usage
         )
     }
 }

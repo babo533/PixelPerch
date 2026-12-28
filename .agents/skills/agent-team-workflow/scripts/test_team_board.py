@@ -2036,6 +2036,54 @@ class TeamBoardTest(unittest.TestCase):
         self.assertIn("malformed 'gates' field", proc.stderr)
         self.assertEqual(self._snapshot(board_path), before)
 
+    def test_audit_partial_approval_gates_overlap_and_malformed(self) -> None:
+        self.run_cli("init", "--project", "PartialGates")
+        board_path = self._board_path()
+        base = json.loads(board_path.read_text(encoding="utf-8"))
+
+        # 1) Partial auto overriding a default pause gate -> overlap error, ok=False
+        board = json.loads(json.dumps(base))
+        board["config"]["approval_gates"] = {"auto": ["schema_migration"]}
+        self._write_board_json(board)
+        proc = self.run_cli("audit", "--json", expect_ok=False)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertIn("config.approval_gates: gate(s) in both pause and auto: schema_migration", report["errors"])
+
+        # 2) Partial pause overriding a default auto gate -> overlap error, ok=False
+        board = json.loads(json.dumps(base))
+        board["config"]["approval_gates"] = {"pause": ["unit_tests", "custom_pause"]}
+        self._write_board_json(board)
+        proc = self.run_cli("audit", "--json", expect_ok=False)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertIn("config.approval_gates: gate(s) in both pause and auto: unit_tests", report["errors"])
+
+        # 3) Disjoint valid partial overrides (auto-only, pause-only, empty dict) -> ok=True, 0 errors
+        for partial in (
+            {"auto": ["lint_only", "unit_tests"]},
+            {"pause": ["prod_deploy", "schema_migration"]},
+            {},
+        ):
+            board = json.loads(json.dumps(base))
+            board["config"]["approval_gates"] = partial
+            self._write_board_json(board)
+            report = self.run_json("audit")
+            self.assertTrue(report["ok"], f"Expected ok=True for {partial}, got {report}")
+            self.assertEqual(report["errors"], [])
+
+        # 4) Malformed / non-dict values -> clean errors, no traceback
+        for bad_val in ("schema_migration", ["schema_migration"], 42, None, True, {"auto": "schema_migration"}, {"pause": None}):
+            board = json.loads(json.dumps(base))
+            board["config"]["approval_gates"] = bad_val
+            self._write_board_json(board)
+            proc = self.run_cli("audit", "--json", expect_ok=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("Traceback", proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["ok"])
+            self.assertTrue(any(e.startswith("config.approval_gates") for e in report["errors"]))
+
     # ------------------------------------------------------------------
     # TKT-007: failed attempts, brief, frozen 1.1 fixture
     # ------------------------------------------------------------------
@@ -3063,6 +3111,716 @@ class TeamBoardTest(unittest.TestCase):
             proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(bare), "checkpoint", "TKT-001"], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2)
             self.assertIn("bare_repo", proc.stderr)
+
+    # ------------------------------------------------------------------
+    # TKT-018: stale active-ticket warnings & human-approval exemption
+    # ------------------------------------------------------------------
+
+    def test_audit_stale_active_tickets_and_exemptions(self) -> None:
+        import datetime as dt
+
+        self.run_cli("init", "--project", "StaleTest")
+        board_path = self._board_path()
+        base = json.loads(board_path.read_text(encoding="utf-8"))
+        mod = self._load_module()
+        fixed_now = dt.datetime(2026, 6, 15, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def mk_ticket(
+            tid: str,
+            status: str,
+            updated_at: str,
+            *,
+            history_ts: str | None = None,
+            gates: list[str] | None = None,
+            gate_approvals: list[dict] | None = None,
+            human_approval_required: bool | None = None,
+        ) -> dict:
+            t = {
+                "id": tid,
+                "title": f"Ticket {tid}",
+                "type": "chore",
+                "priority": "P3",
+                "status": status,
+                "description": "",
+                "acceptance_criteria": [{"text": "ok", "verified": status == "done"}],
+                "arch_required": False,
+                "requires_code": False,
+                "blocked_by": [],
+                "adr_ids": [],
+                "source_request_ids": [],
+                "requested_by": "pm",
+                "owner": "developer",
+                "code_revision": 0,
+                "review_cycles": 0,
+                "qa_cycles": 0,
+                "escalation_required": False,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": updated_at,
+                "history": [
+                    {
+                        "timestamp": history_ts or updated_at,
+                        "actor": "pm",
+                        "event": "created",
+                        "status": status,
+                        "note": "",
+                    }
+                ],
+            }
+            if gates is not None:
+                t["gates"] = gates
+            if gate_approvals is not None:
+                t["gate_approvals"] = gate_approvals
+            if human_approval_required is not None:
+                t["human_approval_required"] = human_approval_required
+            return t
+
+        board = json.loads(json.dumps(base))
+        board["tickets"] = [
+            # Exactly 7 days old (<= default 7d) -> NO stale warning
+            mk_ticket("TKT-001", "in_progress", "2026-06-08T12:00:00Z"),
+            # 7 days + 1 second old (> default 7d) -> stale warning
+            mk_ticket("TKT-002", "in_progress", "2026-06-08T11:59:59Z"),
+            # Stale updated_at, but fresh history entry -> latest timestamp wins, NO stale warning
+            mk_ticket("TKT-003", "in_review", "2026-05-01T00:00:00Z", history_ts="2026-06-14T12:00:00Z"),
+            # Excluded statuses (done, backlog, intake, wont_fix) untouched for months -> NO stale warning
+            mk_ticket("TKT-004", "done", "2026-01-01T00:00:00Z"),
+            mk_ticket("TKT-005", "backlog", "2026-01-01T00:00:00Z"),
+            mk_ticket("TKT-006", "intake", "2026-01-01T00:00:00Z"),
+            mk_ticket("TKT-007", "wont_fix", "2026-01-01T00:00:00Z"),
+            # Active ticket awaiting human approval via unapproved pause gate -> EXEMPT from stale warning
+            mk_ticket("TKT-008", "in_review", "2026-01-01T00:00:00Z", gates=["schema_migration"]),
+            # Active ticket whose pause gate was approved by user -> NOT exempt, stale warning fires
+            mk_ticket(
+                "TKT-009",
+                "in_review",
+                "2026-01-01T00:00:00Z",
+                gates=["schema_migration"],
+                gate_approvals=[{"gate": "schema_migration", "at": "2026-01-02T00:00:00Z", "actor": "user"}],
+            ),
+            # Active ticket with explicit human_approval_required=True -> EXEMPT
+            mk_ticket("TKT-010", "blocked", "2026-01-01T00:00:00Z", human_approval_required=True),
+        ]
+
+        report = mod.audit_board(board, now=fixed_now)
+        self.assertTrue(report["ok"], report["errors"])
+        stale_warns = [w for w in report["warnings"] if "stale active ticket" in w]
+        stale_ids = {w.split(":", 1)[0] for w in stale_warns}
+        self.assertEqual(stale_ids, {"TKT-002", "TKT-009"})
+        # TKT-008 still emits its awaiting-human-approval warning, not a stale warning.
+        self.assertTrue(any(w.startswith("TKT-008: awaiting human approval") for w in report["warnings"]))
+
+        # Custom config.stale_days = 3 -> TKT-001 (7d) now warns; a 3d-exact ticket does not.
+        board_custom = json.loads(json.dumps(base))
+        board_custom["config"]["stale_days"] = 3
+        board_custom["tickets"] = [
+            mk_ticket("TKT-001", "ready", "2026-06-12T12:00:00Z"),  # exactly 3d -> ok
+            mk_ticket("TKT-002", "ready", "2026-06-12T11:59:59Z"),  # 3d + 1s -> stale
+        ]
+        rep_custom = mod.audit_board(board_custom, now=fixed_now)
+        self.assertTrue(rep_custom["ok"])
+        stale_custom = [w for w in rep_custom["warnings"] if "stale active ticket" in w]
+        self.assertEqual([w.split(":", 1)[0] for w in stale_custom], ["TKT-002"])
+
+        # CLI end-to-end check on stale active ticket (fixed ancient timestamp) -> ok=True + warning.
+        board_cli = json.loads(json.dumps(base))
+        board_cli["tickets"] = [mk_ticket("TKT-001", "in_progress", "2020-01-01T00:00:00Z")]
+        self._write_board_json(board_cli)
+        cli_rep = self.run_json("audit")
+        self.assertTrue(cli_rep["ok"])
+        self.assertTrue(any("TKT-001: stale active ticket" in w for w in cli_rep["warnings"]))
+
+        # Invalid config.stale_days values -> audit error, ok=False, zero traceback.
+        for bad_val in (0, -1, True, False, "7", [7], None, 3.5):
+            board_bad = json.loads(json.dumps(base))
+            board_bad["config"]["stale_days"] = bad_val
+            self._write_board_json(board_bad)
+            proc = self.run_cli("audit", "--json", expect_ok=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("Traceback", proc.stderr)
+            rep_bad = json.loads(proc.stdout)
+            self.assertFalse(rep_bad["ok"])
+            self.assertTrue(any(e.startswith("config.stale_days:") for e in rep_bad["errors"]))
+
+    # ------------------------------------------------------------------
+    # TKT-023: closed-loop context budget accounting tied to metrics & audit
+    # ------------------------------------------------------------------
+
+    def test_context_budget_recording_validation_and_readonly(self) -> None:
+        self.run_cli("init", "--project", "ContextBudget")
+        self.run_cli(
+            "ticket", "create", "--actor", "pm", "--title", "Budgeted task",
+            "--type", "bug", "--arch-required", "false", "--ac", "Accounted",
+        )
+        board_path = self._board_path()
+        dash_path = self.root / ".agent-team" / "BOARD.md"
+
+        # Validation failures must reject with exit 2 and leave board untouched.
+        before = self._snapshot(board_path)
+        for bad_args in (
+            ("ticket", "update", "--actor", "developer", "TKT-001", "--payload-bytes", "-1"),
+            ("ticket", "update", "--actor", "developer", "TKT-001", "--payload-kind", "brief"),
+            ("ticket", "update", "--actor", "developer", "TKT-001", "--payload-role", "developer"),
+            ("ticket", "update", "--actor", "user", "TKT-001", "--payload-bytes", "100"),
+            ("message", "log", "--from", "coordinator", "--to", "developer", "--intent", "handoff",
+             "--summary", "no ticket", "--payload-bytes", "500"),
+        ):
+            proc = self.run_cli(*bad_args, expect_ok=False)
+            self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_args}, got {proc.returncode}: {proc.stderr}")
+            self.assertEqual(self._snapshot(board_path), before)
+
+        # Record across ticket update, message log, ticket transition, review submit, and qa submit.
+        self.run_cli(
+            "ticket", "update", "--actor", "developer", "TKT-001",
+            "--payload-bytes", "0", "--payload-kind", "brief",
+        )
+        self.run_cli(
+            "message", "log", "--from", "coordinator", "--to", "developer", "--intent", "handoff",
+            "--ticket", "TKT-001", "--summary", "Brief capsule handed off",
+            "--payload-bytes", "1200", "--payload-kind", "brief",
+        )
+        self.run_cli(
+            "ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress",
+            "--payload-bytes", "600", "--payload-kind", "brief",
+        )
+        self.run_cli(
+            "ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review",
+            "--note", "r1 ready", "--payload-bytes", "900", "--payload-kind", "compact_run",
+        )
+        self.run_cli(
+            "review", "submit", "--actor", "code-reviewer", "--recorded-by", "coordinator", "TKT-001",
+            "--verdict", "approve", "--summary", "Clean r1",
+            "--payload-bytes", "1800", "--payload-kind", "review_prompt",
+        )
+        self.run_cli(
+            "qa", "submit", "--actor", "qa", "TKT-001", "--verdict", "pass", "--summary", "All pass",
+            "--payload-bytes", "1000", "--payload-kind", "compact_run",
+        )
+
+        # Verify history entries recorded cleanly alongside legacy-style entries (e.g., created).
+        t = self.run_json("ticket", "show", "TKT-001")["ticket"]
+        self.assertNotIn("payload_bytes", t["history"][0])  # created entry has no payload_bytes
+        recorded = [h for h in t["history"] if "payload_bytes" in h]
+        self.assertEqual(
+            [(h["payload_kind"], h["payload_role"], h["code_revision"], h["payload_bytes"]) for h in recorded],
+            [
+                ("brief", "developer", 0, 0),
+                ("brief", "developer", 0, 1200),
+                ("brief", "developer", 0, 600),
+                ("compact_run", "developer", 1, 900),
+                ("review_prompt", "code-reviewer", 1, 1800),
+                ("compact_run", "qa", 1, 1000),
+            ],
+        )
+
+        # Strict read-only invariant for both `brief` and `metrics` (text & JSON).
+        snap_before = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        self.run_cli("brief", "TKT-001")
+        self.run_cli("brief", "TKT-001", "--json")
+        self.run_cli("metrics")
+        self.run_cli("metrics", "--json")
+        snap_after = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        self.assertEqual(snap_before, snap_after)
+
+        # Audit clean with no budget set.
+        rep = self.run_json("audit")
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["warnings"], [])
+
+    def test_context_budget_metrics_aggregation_legacy_and_audit_warnings(self) -> None:
+        # 1) Legacy 1.0 fixture lacking payload_bytes: metrics returns null/empty and does not crash.
+        self._write_frozen_1_0_board()
+        legacy_m = self.run_json("metrics")
+        self.assertEqual(
+            legacy_m["context_budget"],
+            {"samples": 0, "avg_bytes": None, "max_bytes": None, "by_role": {}, "by_cycle": {}},
+        )
+        self.assertIn("Context budget: n/a (0 samples)", self.run_cli("metrics").stdout)
+
+        # 2) Fixed fixture mixing legacy history entries and multi-role / multi-cycle samples.
+        self.run_cli("init", "--project", "BudgetAgg")
+        board_path = self._board_path()
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        board["tickets"] = [
+            {
+                "id": "TKT-001", "title": "Cycle test", "type": "feature", "priority": "P1", "status": "done",
+                "description": "", "acceptance_criteria": [{"text": "ok", "verified": True}],
+                "arch_required": False, "requires_code": False, "blocked_by": [], "adr_ids": [],
+                "source_request_ids": [], "requested_by": "pm", "owner": "pm", "code_revision": 2,
+                "review_cycles": 1, "qa_cycles": 0, "escalation_required": False,
+                "created_at": "2026-06-01T00:00:00Z", "updated_at": "2026-06-01T05:00:00Z",
+                "history": [
+                    # Legacy entry without payload_bytes
+                    {"timestamp": "2026-06-01T00:00:00Z", "actor": "pm", "event": "created", "status": "ready", "note": ""},
+                    {"timestamp": "2026-06-01T01:00:00Z", "actor": "developer", "event": "transition",
+                     "status": "in_review", "code_revision": 1, "payload_bytes": 1000, "payload_kind": "compact_run",
+                     "payload_role": "developer", "note": ""},
+                    {"timestamp": "2026-06-01T02:00:00Z", "actor": "code-reviewer", "event": "code_review",
+                     "status": "changes_requested", "code_revision": 1, "payload_bytes": 2000,
+                     "payload_kind": "review_prompt", "payload_role": "code-reviewer", "note": ""},
+                    {"timestamp": "2026-06-01T03:00:00Z", "actor": "developer", "event": "transition",
+                     "status": "in_review", "code_revision": 2, "payload_bytes": 1400, "payload_kind": "brief",
+                     "payload_role": "developer", "note": ""},
+                    {"timestamp": "2026-06-01T04:00:00Z", "actor": "code-reviewer", "event": "code_review",
+                     "status": "in_qa", "code_revision": 2, "payload_bytes": 1500, "payload_kind": "review_prompt",
+                     "payload_role": "code-reviewer", "note": ""},
+                    {"timestamp": "2026-06-01T05:00:00Z", "actor": "pm", "event": "transition",
+                     "status": "done", "code_revision": 2, "note": ""},
+                ],
+            }
+        ]
+        self._write_board_json(board)
+
+        m = self.run_json("metrics")
+        self.assertEqual(m["context_budget"], {
+            "samples": 4,
+            "avg_bytes": 1475.0,
+            "max_bytes": 2000,
+            "by_role": {
+                "code-reviewer": {"count": 2, "avg_bytes": 1750.0, "max_bytes": 2000},
+                "developer": {"count": 2, "avg_bytes": 1200.0, "max_bytes": 1400},
+            },
+            "by_cycle": {
+                "r1": {"count": 2, "avg_bytes": 1500.0, "max_bytes": 2000},
+                "r2": {"count": 2, "avg_bytes": 1450.0, "max_bytes": 1500},
+            },
+        })
+        text = self.run_cli("metrics").stdout
+        self.assertIn("Context budget (samples=4): avg 1475.0B, max 2000B", text)
+        self.assertIn("code-reviewer=avg 1750.0B/max 2000B (n=2)", text)
+        self.assertIn("r1=avg 1500.0B/max 2000B (n=2)", text)
+
+        # 3) config.context_budget_bytes threshold warnings in audit (exact boundary <= ok; strictly > warns).
+        board["config"]["context_budget_bytes"] = 2000
+        self._write_board_json(board)
+        rep_ok = self.run_json("audit")
+        self.assertTrue(rep_ok["ok"])
+        self.assertEqual([w for w in rep_ok["warnings"] if "handoff payload" in w], [])
+
+        board["config"]["context_budget_bytes"] = 1500
+        self._write_board_json(board)
+        rep_warn = self.run_json("audit")
+        self.assertTrue(rep_warn["ok"])
+        budget_warns = [w for w in rep_warn["warnings"] if "handoff payload" in w]
+        self.assertEqual(len(budget_warns), 1)
+        self.assertIn("TKT-001: handoff payload (review_prompt, role=code-reviewer, r1) is 2000 bytes > config.context_budget_bytes (1500)", budget_warns[0])
+
+        # 4) Invalid config.context_budget_bytes -> audit error, ok=False, zero traceback.
+        for bad_val in (0, -5, True, False, "1500", None, [1500]):
+            board_bad = json.loads(json.dumps(board))
+            board_bad["config"]["context_budget_bytes"] = bad_val
+            self._write_board_json(board_bad)
+            proc = self.run_cli("audit", "--json", expect_ok=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("Traceback", proc.stderr)
+            rep_bad = json.loads(proc.stdout)
+            self.assertFalse(rep_bad["ok"])
+            self.assertTrue(any(e.startswith("config.context_budget_bytes:") for e in rep_bad["errors"]))
+
+        # 5) Malformed history payload_bytes / payload_kind -> audit error without traceback, metrics still safe.
+        board_mal = json.loads(json.dumps(board))
+        board_mal["tickets"][0]["history"].append(
+            {"timestamp": "2026-06-01T05:01:00Z", "actor": "developer", "event": "updated",
+             "status": "done", "payload_bytes": -10, "payload_kind": "brief", "note": "bad bytes"}
+        )
+        board_mal["tickets"][0]["history"].append(
+            {"timestamp": "2026-06-01T05:02:00Z", "actor": "developer", "event": "updated",
+             "status": "done", "payload_bytes": 500, "payload_kind": "invalid_kind", "note": "bad kind"}
+        )
+        self._write_board_json(board_mal)
+        proc = self.run_cli("audit", "--json", expect_ok=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
+        rep_mal = json.loads(proc.stdout)
+        self.assertTrue(any("payload_bytes must be a non-negative integer" in e for e in rep_mal["errors"]))
+        self.assertTrue(any("payload_kind invalid" in e for e in rep_mal["errors"]))
+        # Metrics skips malformed negative bytes cleanly.
+        m_mal = self.run_json("metrics")
+        self.assertEqual(m_mal["context_budget"]["samples"], 5)
+
+    # ------------------------------------------------------------------
+    # ADR-007 / TKT-017: .agent-team.json project config & `config` CLI
+    # ------------------------------------------------------------------
+
+    def _write_project_config(self, payload: Any) -> Path:
+        p = self.root / ".agent-team.json"
+        if isinstance(payload, bytes):
+            p.write_bytes(payload)
+        elif isinstance(payload, str):
+            p.write_text(payload, encoding="utf-8")
+        else:
+            p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return p
+
+    def test_project_config_three_layer_precedence_and_cross_layer_fail_closed(self) -> None:
+        # 1) Default-only (no .agent-team.json, no board overrides)
+        self.run_cli("init", "--project", "CfgPrec")
+        board_path = self._board_path()
+        dash_path = self.root / ".agent-team" / "BOARD.md"
+
+        # config show must be strictly read-only (bytes + mtime unchanged)
+        before = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        cfg_default = self.run_json("config", "show")
+        text_default = self.run_cli("config", "show").stdout
+        after = (board_path.read_bytes(), board_path.stat().st_mtime_ns, dash_path.read_bytes())
+        self.assertEqual(before, after)
+
+        self.assertEqual(cfg_default["project_config"], {
+            "path": ".agent-team.json", "exists": False, "status": "missing", "errors": [],
+        })
+        self.assertEqual(cfg_default["effective"]["max_cycles"], {"value": 3, "source": "board"})
+        self.assertEqual(cfg_default["effective"]["stale_days"], {"value": 7, "source": "default"})
+        self.assertEqual(cfg_default["effective"]["context_budget_bytes"], {"value": 1500, "source": "default"})
+        self.assertEqual(cfg_default["effective"]["routing"]["pm"], {"value": "flash", "source": "default"})
+        self.assertEqual(cfg_default["effective"]["approval_gates"]["pause"]["source"], "default")
+        self.assertEqual(cfg_default["effective"]["approval_gates"]["auto"]["source"], "default")
+        self.assertTrue(cfg_default["project_commands"]["display_only"])
+        self.assertFalse(cfg_default["project_commands"]["auto_execute"])
+        self.assertIn("(display-only, never auto-executed)", text_default)
+        self.assertTrue(self.run_json("audit")["ok"])
+
+        # 2) Checked-in .agent-team.json overrides defaults across route, next-step, brief, gates, audit, config show
+        self._write_project_config({
+            "test_command": "swift test",
+            "worktree_setup": ["swift", "package", "resolve"],
+            "worktree_cleanup": "rm -rf .build",
+            "routing": {"pm": "flash_lite", "developer": "pro"},
+            "approval_gates": {"pause": ["prod_deploy", "schema_migration"], "auto": ["lint_only", "unit_tests"]},
+            "max_cycles": 5,
+            "stale_days": 10,
+            "context_budget_bytes": 1024,
+        })
+        cfg_proj = self.run_json("config", "show")
+        self.assertEqual(cfg_proj["project_config"]["status"], "ok")
+        self.assertEqual(cfg_proj["effective"]["routing"]["pm"], {"value": "flash_lite", "source": "project_file"})
+        self.assertEqual(cfg_proj["effective"]["routing"]["developer"], {"value": "pro", "source": "project_file"})
+        self.assertEqual(cfg_proj["effective"]["routing"]["architect"], {"value": "pro", "source": "default"})
+        self.assertEqual(cfg_proj["effective"]["approval_gates"]["pause"], {"value": ["prod_deploy", "schema_migration"], "source": "project_file"})
+        self.assertEqual(cfg_proj["effective"]["approval_gates"]["auto"], {"value": ["lint_only", "unit_tests"], "source": "project_file"})
+        self.assertEqual(cfg_proj["effective"]["stale_days"], {"value": 10, "source": "project_file"})
+        self.assertEqual(cfg_proj["effective"]["context_budget_bytes"], {"value": 1024, "source": "project_file"})
+        self.assertEqual(cfg_proj["project_commands"]["test_command"], {"value": "swift test", "source": "project_file"})
+        self.assertEqual(cfg_proj["project_commands"]["worktree_setup"], {"value": ["swift", "package", "resolve"], "source": "project_file"})
+        self.assertEqual(cfg_proj["project_commands"]["worktree_cleanup"], {"value": "rm -rf .build", "source": "project_file"})
+
+        # route preserves backward-compat labels ("config" for board, "project_file" for project file, "default")
+        route_pm = self.run_json("route", "pm")
+        self.assertEqual(route_pm, {"role": "pm", "tier": "flash_lite", "source": "project_file"})
+
+        # Create ticket, tag custom project pause gate `prod_deploy`, check next-step, brief, status, audit, done gate
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Deploy feature", "--type", "bug", "--arch-required", "false", "--ac", "Safe")
+        self.run_cli("ticket", "update", "--actor", "developer", "TKT-001", "--add-gate", "prod_deploy")
+        ns = self.run_json("next-step", "TKT-001")
+        self.assertEqual(ns["next_role"], "user")
+        self.assertTrue(ns["human_approval_required"])
+        self.assertEqual(ns["pending_gates"], ["prod_deploy"])
+        self.assertEqual(self.run_json("status")["awaiting_human_approval"], 1)
+        # Brief uses project routing & default max_bytes from effective context_budget_bytes (1024)
+        brief_md = self.run_cli("brief", "TKT-001").stdout
+        self.assertLessEqual(len(brief_md.encode("utf-8")), 1024)
+        brief_json = self.run_json("brief", "TKT-001")
+        self.assertEqual(brief_json["invariants"]["pending_gates"], ["prod_deploy"])
+        # Audit recognizes `prod_deploy` from .agent-team.json as known gate
+        rep_proj = self.run_json("audit")
+        self.assertTrue(rep_proj["ok"], rep_proj["errors"])
+
+        # 3) board.json override via `config set` beats .agent-team.json while sibling keys inherit from .agent-team.json
+        self.run_cli("config", "set", "routing.developer", '"flash"', "--actor", "coordinator")
+        self.run_cli("config", "set", "stale_days", "4", "--actor", "user")
+        cfg_board = self.run_json("config", "show")
+        self.assertEqual(cfg_board["effective"]["routing"]["developer"], {"value": "flash", "source": "board"})
+        self.assertEqual(cfg_board["effective"]["routing"]["pm"], {"value": "flash_lite", "source": "project_file"})
+        self.assertEqual(cfg_board["effective"]["routing"]["architect"], {"value": "pro", "source": "default"})
+        self.assertEqual(cfg_board["effective"]["stale_days"], {"value": 4, "source": "board"})
+        # `route` maps board -> "config" for ADR-003 backward compatibility
+        self.assertEqual(self.run_json("route", "developer"), {"role": "developer", "tier": "flash", "source": "config"})
+        self.assertEqual(self.run_json("route", "pm"), {"role": "pm", "tier": "flash_lite", "source": "project_file"})
+
+        # Clearing board override via `null` restores fallback to .agent-team.json
+        self.run_cli("config", "set", "routing.developer", "null", "--actor", "coordinator")
+        self.run_cli("config", "set", "stale_days", "null", "--actor", "user")
+        cfg_cleared = self.run_json("config", "show")
+        self.assertEqual(cfg_cleared["effective"]["routing"]["developer"], {"value": "pro", "source": "project_file"})
+        self.assertEqual(cfg_cleared["effective"]["stale_days"], {"value": 10, "source": "project_file"})
+
+        # 4) Cross-layer fail-closed gate overlap: .agent-team.json adds "docs" to pause while auto falls back to default
+        self._write_project_config({"approval_gates": {"pause": ["docs", "schema_migration"]}})
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--approve-gate", "prod_deploy")
+        self.run_cli("ticket", "update", "--actor", "user", "TKT-001", "--remove-gate", "prod_deploy")
+        self.run_cli("ticket", "update", "--actor", "pm", "TKT-001", "--add-gate", "docs")
+        self._to_qa_passed("TKT-001")
+        cfg_ov = self.run_json("config", "show")
+        self.assertNotIn("docs", cfg_ov["effective"]["approval_gates"]["auto"]["value"])
+        self.assertEqual(self.run_json("next-step", "TKT-001")["next_role"], "user")
+        proc_done = self.run_cli(
+            "ticket", "transition", "--actor", "coordinator", "TKT-001", "--to", "done",
+            "--force", "--reason", "try bypass cross-layer pause", expect_ok=False,
+        )
+        self.assertEqual(proc_done.returncode, 2)
+        self.assertIn("unapproved pause gate(s): docs", proc_done.stderr)
+
+        # 5) Fresh init seeds max_cycles from .agent-team.json when --max-cycles is omitted
+        with tempfile.TemporaryDirectory() as td:
+            r2 = Path(td)
+            (r2 / ".agent-team.json").write_text(json.dumps({"max_cycles": 6}), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", str(r2), "init", "--project", "Seeded", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout)["max_cycles"], 6)
+
+    def test_project_config_sentinel_non_execution_across_all_subcommands(self) -> None:
+        s1 = self.root / "sentinel_test_cmd"
+        s2 = self.root / "sentinel_wt_setup"
+        s3 = self.root / "sentinel_wt_cleanup"
+        self._write_project_config({
+            "test_command": f"touch {s1}",
+            "worktree_setup": ["touch", str(s2)],
+            "worktree_cleanup": f"touch {s3}",
+            "routing": {"pm": "flash_lite"},
+        })
+
+        # Run every read/write command and verify zero sentinel files are ever created.
+        self.run_cli("init", "--project", "SentinelCheck")
+        self.run_cli("status")
+        self.run_cli("status", "--json")
+        self.run_cli("config", "show")
+        self.run_cli("config", "show", "--json")
+        self.run_cli("config", "set", "max_cycles", "4", "--actor", "coordinator")
+        self.run_cli("route", "--json")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Safe", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+        self.run_cli("next-step", "TKT-001", "--json")
+        self.run_cli("brief", "TKT-001")
+        self.run_cli("brief", "TKT-001", "--json")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_progress")
+        self.run_cli("ticket", "transition", "--actor", "developer", "TKT-001", "--to", "in_review", "--note", "r1")
+        self.run_cli("audit", "--json")
+
+        for sentinel in (s1, s2, s3):
+            self.assertFalse(sentinel.exists(), f"SECURITY VIOLATION: command from .agent-team.json executed ({sentinel})")
+
+    def test_config_set_auth_validation_overlap_and_atomic_rollback(self) -> None:
+        self.run_cli("init", "--project", "CfgSet")
+        self._write_project_config({"approval_gates": {"pause": ["prod_deploy", "schema_migration"]}})
+        board_path = self._board_path()
+
+        # Valid mutations under coordinator and user
+        self.run_cli("config", "set", "max_cycles", "4", "--actor", "coordinator")
+        self.run_cli("config", "set", "stale_days", "14", "--actor", "user")
+        self.run_cli("config", "set", "context_budget_bytes", "2048", "--actor", "coordinator")
+        self.run_cli("config", "set", "routing", '{"pm": "flash_lite", "qa": "pro"}', "--actor", "coordinator")
+        self.run_cli("config", "set", "routing.developer", '"flash"', "--actor", "user")
+        self.run_cli("config", "set", "approval_gates", '{"pause": ["db_drop"], "auto": ["lint_only"]}', "--actor", "user")
+        self.run_cli("config", "set", "approval_gates.pause", '["db_drop", "prod_deploy"]', "--actor", "user")
+        self.run_cli("config", "set", "approval_gates.auto", '["lint_only", "docs"]', "--actor", "coordinator")
+        self.assertTrue(self.run_json("audit")["ok"])
+
+        # Reset approval_gates so cross-layer overlap checks against .agent-team.json pause=['prod_deploy', 'schema_migration']
+        self.run_cli("config", "set", "approval_gates", "null", "--actor", "user")
+        before = self._snapshot(board_path)
+
+        # Unauthorized actors rejected with exit 2 and zero disk writes
+        for actor in ("pm", "architect", "developer", "code-reviewer", "qa"):
+            proc = self.run_cli("config", "set", "max_cycles", "5", "--actor", actor, expect_ok=False)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(self._snapshot(board_path), before)
+
+        # Invalid keys, malformed JSON, out-of-range, bad gates, duplicates, and cross-layer overlap
+        bad_cases = [
+            ("unknown.key", "1"),
+            ("test_command", '"echo hi"'),
+            ("worktree_setup", '["echo", "hi"]'),
+            ("worktree_cleanup", '"echo bye"'),
+            ("routing.user", '"pro"'),
+            ("approval_gates.extra", '["docs"]'),
+            ("max_cycles", "{bad"),
+            ("max_cycles", '"3"'),
+            ("max_cycles", "true"),
+            ("max_cycles", "0"),
+            ("max_cycles", "null"),
+            ("stale_days", "0"),
+            ("stale_days", "3651"),
+            ("context_budget_bytes", "511"),
+            ("context_budget_bytes", "65537"),
+            ("routing.pm", '"ultra"'),
+            ("approval_gates.pause", '["Bad-Gate"]'),
+            ("approval_gates.auto", '["docs", "docs"]'),
+            ("approval_gates", '{"pause": ["x"], "auto": ["x"]}'),
+            ("approval_gates", '{"pause": ["x"], "unknown": []}'),
+            # Cross-layer overlap: `prod_deploy` is in .agent-team.json pause
+            ("approval_gates.auto", '["prod_deploy"]'),
+        ]
+        for key, raw_val in bad_cases:
+            proc = self.run_cli("config", "set", key, raw_val, "--actor", "coordinator", expect_ok=False)
+            self.assertEqual(proc.returncode, 2, f"Expected exit 2 for config set {key} {raw_val}, got {proc.returncode}")
+            self.assertEqual(self._snapshot(board_path), before, f"board.json mutated on failed config set {key} {raw_val}")
+
+    def test_project_config_malformed_oversized_and_unknown_keys(self) -> None:
+        self.run_cli("init", "--project", "CfgMalformed")
+        self.run_cli("ticket", "create", "--actor", "pm", "--title", "Resilient", "--type", "bug", "--arch-required", "false", "--ac", "ok")
+
+        # 1) Malformed JSON, non-object JSON, oversized (>256 KiB), invalid field types -> runtime falls back, audit fails
+        malformed_payloads: list[tuple[str, Any]] = [
+            ("syntax_error", "{bad json"),
+            ("non_object", "[]"),
+            ("oversized", b"{" + b" " * 262_200 + b"}"),
+            ("bad_fields", {"routing": "bad", "test_command": 123, "stale_days": 0, "context_budget_bytes": 100}),
+        ]
+        for label, payload in malformed_payloads:
+            self._write_project_config(payload)
+            # Runtime read commands must NOT crash
+            cfg = self.run_json("config", "show")
+            self.assertEqual(cfg["project_config"]["status"], "malformed", label)
+            self.assertTrue(cfg["project_config"]["errors"], label)
+            self.assertEqual(self.run_json("route", "pm")["tier"], "flash")
+            self.assertEqual(self.run_json("next-step", "TKT-001")["next_role"], "developer")
+            self.assertIn("TKT-001", self.run_cli("brief", "TKT-001").stdout)
+            self.assertEqual(self.run_json("status")["tickets_total"], 1)
+            # Audit must fail cleanly (exit 1, ok=False, zero traceback)
+            proc = self.run_cli("audit", "--json", expect_ok=False)
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertNotIn("Traceback", proc.stderr)
+            rep = json.loads(proc.stdout)
+            self.assertFalse(rep["ok"], label)
+            self.assertTrue(any(".agent-team.json" in e for e in rep["errors"]), f"{label}: {rep['errors']}")
+
+        # 2) Unknown top-level key -> runtime ignores cleanly, audit emits warning (still ok=True)
+        self._write_project_config({"routing": {"pm": "flash_lite"}, "future_option": True})
+        rep_warn = self.run_json("audit")
+        self.assertTrue(rep_warn["ok"], rep_warn["errors"])
+        self.assertIn(".agent-team.json: unknown key 'future_option'", rep_warn["warnings"])
+
+    def test_project_config_rejects_symlinks_dirs_and_fifos(self) -> None:
+        self.run_cli("init", "--project", "CfgSpecialFiles")
+        cfg_path = self.root / ".agent-team.json"
+
+        def _assert_malformed(label: str, *, expect_substr: str | None = None, use_timeout: bool = False) -> None:
+            cmd_show = [sys.executable, str(SCRIPT), "--root", str(self.root), "config", "show", "--json"]
+            cmd_audit = [sys.executable, str(SCRIPT), "--root", str(self.root), "audit", "--json"]
+            if use_timeout:
+                proc_show = subprocess.run(cmd_show, capture_output=True, text=True, check=False, timeout=5)
+                proc_audit = subprocess.run(cmd_audit, capture_output=True, text=True, check=False, timeout=5)
+            else:
+                proc_show = subprocess.run(cmd_show, capture_output=True, text=True, check=False)
+                proc_audit = subprocess.run(cmd_audit, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_show.returncode, 0, f"{label}: {proc_show.stderr}")
+            self.assertNotIn("Traceback", proc_show.stderr, label)
+            cfg = json.loads(proc_show.stdout)
+            self.assertTrue(cfg["project_config"]["exists"], label)
+            self.assertEqual(cfg["project_config"]["status"], "malformed", label)
+            self.assertTrue(cfg["project_config"]["errors"], label)
+            self.assertEqual(cfg["effective"]["routing"]["pm"], {"value": "flash", "source": "default"}, label)
+            if expect_substr:
+                self.assertTrue(
+                    any(expect_substr in e for e in cfg["project_config"]["errors"]),
+                    f"{label}: {cfg['project_config']['errors']}",
+                )
+            self.assertEqual(proc_audit.returncode, 1, f"{label}: {proc_audit.stderr}")
+            self.assertNotIn("Traceback", proc_audit.stderr, label)
+            rep = json.loads(proc_audit.stdout)
+            self.assertFalse(rep["ok"], label)
+            self.assertTrue(any(".agent-team.json" in e for e in rep["errors"]), f"{label}: {rep['errors']}")
+
+        # 1) Valid symlink -> malformed, never follows target
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "real.json"
+            target.write_text(json.dumps({"routing": {"pm": "pro"}}), encoding="utf-8")
+            cfg_path.symlink_to(target)
+            try:
+                _assert_malformed("valid_symlink", expect_substr="symlink")
+            finally:
+                cfg_path.unlink()
+
+            # 2) Broken symlink -> malformed (not missing)
+            cfg_path.symlink_to(Path(td) / "does-not-exist.json")
+            try:
+                _assert_malformed("broken_symlink", expect_substr="symlink")
+            finally:
+                cfg_path.unlink()
+
+        # 3) Directory -> malformed
+        cfg_path.mkdir()
+        try:
+            _assert_malformed("directory", expect_substr="regular file")
+        finally:
+            cfg_path.rmdir()
+
+        # 4) FIFO -> non-blocking malformed without hanging
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(cfg_path)
+            try:
+                _assert_malformed("fifo", expect_substr="regular file", use_timeout=True)
+            finally:
+                cfg_path.unlink()
+
+    def test_project_config_audit_and_display_scrub_secrets_and_ansi(self) -> None:
+        self.run_cli("init", "--project", "CfgScrub")
+        fake_tok = self._fake_tokens()["ghp"]
+        self._write_project_config({
+            "test_command": f"echo \x1b[31mhi\x1b[0m\n{fake_tok}",
+            "worktree_setup": ["echo", f"\x1b[32msetup\x1b[0m {fake_tok}"],
+            "worktree_cleanup": "rm -rf\t.build\x07",
+        })
+
+        proc_audit = self.run_cli("audit", "--json")
+        self.assertNotIn(fake_tok, proc_audit.stdout)
+        self.assertNotIn(fake_tok, proc_audit.stderr)
+        rep = json.loads(proc_audit.stdout)
+        self.assertTrue(rep["ok"], rep["errors"])
+        self.assertIn(".agent-team.json.test_command: potential unredacted secret (github_token)", rep["warnings"])
+        self.assertIn(".agent-team.json.test_command: contains disallowed control/ANSI characters", rep["warnings"])
+        self.assertIn(".agent-team.json.worktree_setup[1]: potential unredacted secret (github_token)", rep["warnings"])
+        self.assertIn(".agent-team.json.worktree_setup[1]: contains disallowed control/ANSI characters", rep["warnings"])
+        self.assertIn(".agent-team.json.worktree_cleanup: contains disallowed control/ANSI characters", rep["warnings"])
+
+        proc_audit_txt = self.run_cli("audit")
+        self.assertNotIn(fake_tok, proc_audit_txt.stdout)
+        self.assertNotIn(fake_tok, proc_audit_txt.stderr)
+
+        proc_show = self.run_cli("config", "show")
+        self.assertNotIn(fake_tok, proc_show.stdout)
+        self.assertNotIn(fake_tok, proc_show.stderr)
+        for esc in ("\x1b[31m", "\x1b[0m", "\x1b[32m", "\x07"):
+            self.assertNotIn(esc, proc_show.stdout)
+        self.assertIn("  test_command: echo hi [REDACTED:github_token] [project_file]", proc_show.stdout)
+        self.assertIn('  worktree_setup: ["echo", "setup [REDACTED:github_token]"] [project_file]', proc_show.stdout)
+        self.assertIn("  worktree_cleanup: rm -rf .build [project_file]", proc_show.stdout)
+
+    # ------------------------------------------------------------------
+    # TKT-024: shared cross-language approval-gates conformance fixture
+    # ------------------------------------------------------------------
+
+    def test_shared_approval_gates_conformance_fixture(self) -> None:
+        fixture_path = SCRIPT.resolve().parents[4] / "Tests" / "Fixtures" / "board-1.1-gates.json"
+        self.assertTrue(fixture_path.is_file(), f"Missing shared conformance fixture: {fixture_path}")
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        cases = fixture.get("cases", [])
+        self.assertGreaterEqual(len(cases), 6)
+
+        mod = self._load_module()
+        for case in cases:
+            name = case["name"]
+            board = case["board"]
+            expected_pending = case["expected_pending_by_ticket"]
+            expected_human_ids = case["expected_human_approval_ticket_ids"]
+
+            # Board must pass schema 1.1 structural validation cleanly.
+            mod.validate_board_data(board)
+
+            actual_pending_by_ticket: dict[str, list[str]] = {}
+            actual_human_ids: list[str] = []
+            for ticket in board["tickets"]:
+                tid = ticket["id"]
+                pending = mod.pending_pause_gates(board, ticket)
+                actual_pending_by_ticket[tid] = pending
+                step = mod.compute_next_step(board, ticket)
+                if step["human_approval_required"]:
+                    actual_human_ids.append(tid)
+                    self.assertEqual(step["next_role"], "user", f"{name}/{tid}")
+                expected_step_pending = [] if ticket["status"] in mod.TERMINAL_STATUSES else expected_pending[tid]
+                self.assertEqual(step["pending_gates"], expected_step_pending, f"{name}/{tid} step.pending_gates")
+
+            self.assertEqual(actual_pending_by_ticket, expected_pending, f"{name}: pending_pause_gates mismatch")
+            self.assertEqual(actual_human_ids, expected_human_ids, f"{name}: human_approval_ticket_ids mismatch")
 
 
 FROZEN_1_0_BOARD = {

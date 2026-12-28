@@ -17,16 +17,19 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
+import errno
 import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SCHEMA_VERSION = "1.1"
 
@@ -187,8 +190,12 @@ class BoardError(Exception):
     """Domain or validation error raised by team_board operations."""
 
 
+def _utc_now_dt() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
 def utc_now() -> str:
-    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _utc_now_dt().replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def parse_bool(value: str | bool) -> bool:
@@ -252,6 +259,83 @@ def state_dir_for(workspace_root: Path) -> Path:
 
 
 DEFAULT_MAX_CYCLES = 3
+
+# ADR-007 (TKT-017): checked-in project config (.agent-team.json) & `config` CLI
+PROJECT_CONFIG_FILENAME = ".agent-team.json"
+PROJECT_CONFIG_MAX_BYTES = 262_144  # 256 KiB hard read cap (prevents memory DoS)
+
+DEFAULT_STALE_DAYS = 7
+STALE_DAYS_MIN = 1
+STALE_DAYS_MAX = 3650
+STALE_EXCLUDED_STATUSES = {"intake", "backlog", "done", "wont_fix"}
+
+DEFAULT_CONTEXT_BUDGET_BYTES = BRIEF_DEFAULT_MAX_BYTES  # 1500
+CONTEXT_BUDGET_MIN_BYTES = BRIEF_MIN_MAX_BYTES          # 512
+CONTEXT_BUDGET_MAX_BYTES = 65_536                       # 64 KiB
+
+PROJECT_CONFIG_ALLOWED_KEYS = frozenset({
+    "test_command",
+    "routing",
+    "approval_gates",
+    "worktree_setup",
+    "worktree_cleanup",
+    "max_cycles",
+    "stale_days",
+    "context_budget_bytes",
+})
+PROJECT_COMMAND_KEYS = ("test_command", "worktree_setup", "worktree_cleanup")
+CONFIG_SET_ALLOWED_ACTORS = frozenset({"coordinator", "user"})
+
+CONTEXT_PAYLOAD_KINDS = ("brief", "compact_run", "review_prompt", "handoff")
+
+
+class ProjectConfigLoadResult(NamedTuple):
+    path: Path
+    exists: bool
+    status: str  # "missing" | "ok" | "malformed"
+    data: dict[str, Any]
+    errors: list[str]
+    warnings: list[str]
+
+
+def _parse_payload_args(
+    args: argparse.Namespace,
+    default_role: str,
+) -> tuple[int, str, str] | None:
+    """Validate optional --payload-bytes / --payload-kind / --payload-role before lock acquisition."""
+    raw_bytes = getattr(args, "payload_bytes", None)
+    raw_kind = getattr(args, "payload_kind", None)
+    raw_role = getattr(args, "payload_role", None)
+    if raw_bytes is None:
+        if raw_kind is not None or raw_role is not None:
+            raise BoardError("--payload-kind / --payload-role requires --payload-bytes.")
+        return None
+    if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or raw_bytes < 0:
+        raise BoardError(f"Invalid --payload-bytes value {raw_bytes!r}: must be a non-negative integer.")
+    kind = raw_kind or "handoff"
+    if kind not in CONTEXT_PAYLOAD_KINDS:
+        raise BoardError(
+            f"Invalid --payload-kind '{kind}': must be one of {', '.join(CONTEXT_PAYLOAD_KINDS)}."
+        )
+    role = raw_role or default_role
+    if role not in ROLES:
+        raise BoardError(f"Invalid --payload-role '{role}': must be one of {', '.join(ROLES)}.")
+    return raw_bytes, kind, role
+
+
+def _attach_payload(
+    entry: dict[str, Any],
+    payload: tuple[int, str, str] | None,
+    revision: int,
+) -> None:
+    """Attach optional context-budget fields to a ticket history entry."""
+    if payload is None:
+        return
+    pbytes, kind, role = payload
+    entry["payload_bytes"] = pbytes
+    entry["payload_kind"] = kind
+    entry["payload_role"] = role
+    entry.setdefault("code_revision", revision)
 
 
 def validate_max_cycles(value: Any) -> int:
@@ -709,43 +793,401 @@ def truncate_path(path: str, limit: int) -> str:
     return norm
 
 
-def effective_routing(board: dict[str, Any]) -> dict[str, tuple[str, str]]:
-    """role -> (tier, source) where source in {"config", "default"}.
-    Invalid config entries (unknown tier / non-string) fall back to default with source "default"
-    (audit reports them)."""
-    config = board.get("config")
-    routing = config.get("routing") if isinstance(config, dict) else None
-    if not isinstance(routing, dict):
-        routing = {}
-    result: dict[str, tuple[str, str]] = {}
-    for role in ROUTABLE_ROLES:
-        tier = routing.get(role)
-        if isinstance(tier, str) and tier in MODEL_TIERS:
-            result[role] = (tier, "config")
-        else:
-            result[role] = (DEFAULT_ROUTING[role], "default")
-    return result
+def validate_positive_int_config(
+    value: Any,
+    *,
+    key: str,
+    min_value: int = 1,
+    max_value: int | None = None,
+) -> list[str]:
+    """Shared validator for positive integer config keys (used by audit, project config, and config set)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        if max_value is None:
+            return [f"{key}: expected integer >= {min_value}, got {value!r} ({type(value).__name__})"]
+        return [f"{key}: expected integer in [{min_value}, {max_value}], got {value!r} ({type(value).__name__})"]
+    if max_value is not None and value > max_value:
+        return [f"{key}: expected integer in [{min_value}, {max_value}], got {value!r} ({type(value).__name__})"]
+    return []
+
+
+def validate_routing_config(routing_cfg: Any, *, prefix: str = "config.routing") -> list[str]:
+    """Shared validator for routing config dicts."""
+    if not isinstance(routing_cfg, dict):
+        return [f"{prefix}: expected object, got {_describe_actual_type(routing_cfg)}"]
+    errs: list[str] = []
+    for r_role, r_tier in routing_cfg.items():
+        if r_role not in ROUTABLE_ROLES:
+            errs.append(f"{prefix}: unknown role '{r_role}'")
+        elif not isinstance(r_tier, str) or r_tier not in MODEL_TIERS:
+            errs.append(f"{prefix}.{r_role}: invalid tier '{r_tier}'")
+    return errs
 
 
 def _valid_gate_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(g, str) and GATE_NAME_RE.fullmatch(g) for g in value)
 
 
-def effective_approval_gates(board: dict[str, Any]) -> dict[str, list[str]]:
-    """{"pause": [...], "auto": [...]}; per-key fallback to DEFAULT_APPROVAL_GATES when the key
-    is missing or not a list of valid names."""
-    config = board.get("config")
-    gates_cfg = config.get("approval_gates") if isinstance(config, dict) else None
+def validate_approval_gates_config(
+    gates_cfg: Any,
+    *,
+    prefix: str = "config.approval_gates",
+    fallback_pause: list[str] | None = None,
+    fallback_auto: list[str] | None = None,
+    reject_unknown_keys: bool = False,
+) -> list[str]:
+    """Shared validator for approval_gates dicts (valid names, no duplicates, no pause/auto overlap)."""
     if not isinstance(gates_cfg, dict):
-        gates_cfg = {}
-    result: dict[str, list[str]] = {}
+        return [f"{prefix}: expected object, got {_describe_actual_type(gates_cfg)}"]
+    errs: list[str] = []
+    if reject_unknown_keys:
+        for k in gates_cfg:
+            if k not in ("pause", "auto"):
+                errs.append(f"{prefix}: unknown key '{k}' (allowed: pause, auto)")
     for key in ("pause", "auto"):
-        value = gates_cfg.get(key)
-        result[key] = list(value) if _valid_gate_list(value) else list(DEFAULT_APPROVAL_GATES[key])
-    # Fail-closed invariant: pause ∩ auto = ∅ (raw config overlap is still flagged by cmd_audit).
-    pause_set = set(result["pause"])
-    result["auto"] = [g for g in result["auto"] if g not in pause_set]
+        if key not in gates_cfg:
+            continue
+        if not _valid_gate_list(gates_cfg[key]):
+            errs.append(f"{prefix}.{key}: expected list of gate names matching {GATE_NAME_RE.pattern}")
+        elif len(set(gates_cfg[key])) != len(gates_cfg[key]):
+            errs.append(f"{prefix}.{key}: duplicate gate names")
+    fb_pause = DEFAULT_APPROVAL_GATES["pause"] if fallback_pause is None else fallback_pause
+    fb_auto = DEFAULT_APPROVAL_GATES["auto"] if fallback_auto is None else fallback_auto
+    pause_list = (
+        fb_pause
+        if "pause" not in gates_cfg
+        else (gates_cfg["pause"] if _valid_gate_list(gates_cfg["pause"]) else None)
+    )
+    auto_list = (
+        fb_auto
+        if "auto" not in gates_cfg
+        else (gates_cfg["auto"] if _valid_gate_list(gates_cfg["auto"]) else None)
+    )
+    if pause_list is not None and auto_list is not None:
+        overlap = sorted(set(pause_list) & set(auto_list))
+        if overlap:
+            errs.append(f"{prefix}: gate(s) in both pause and auto: {', '.join(overlap)}")
+    return errs
+
+
+def validate_project_command(value: Any, *, key: str) -> list[str]:
+    """Validate a display-only command entry in .agent-team.json (never executed)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        if "\x00" in value:
+            return [f"{key}: must not contain NUL byte"]
+        if not value.strip():
+            return [f"{key}: must be a non-empty string"]
+        if len(value) > 1024:
+            return [f"{key}: exceeds 1024-character limit ({len(value)})"]
+        return []
+    if isinstance(value, list):
+        if not value:
+            return [f"{key}: command list must not be empty"]
+        if len(value) > 64:
+            return [f"{key}: command list exceeds 64-token limit ({len(value)})"]
+        for idx, tok in enumerate(value):
+            if not isinstance(tok, str):
+                return [f"{key}[{idx}]: expected string token, got {_describe_actual_type(tok)}"]
+            if "\x00" in tok:
+                return [f"{key}[{idx}]: must not contain NUL byte"]
+            if not tok.strip():
+                return [f"{key}[{idx}]: token must not be empty"]
+        joined_len = len(" ".join(value))
+        if joined_len > 2048:
+            return [f"{key}: joined command length exceeds 2048 characters ({joined_len})"]
+        return []
+    return [f"{key}: expected non-empty string or list of strings, got {_describe_actual_type(value)}"]
+
+
+def validate_project_config_dict(data: Any) -> tuple[list[str], list[str]]:
+    """Validate parsed .agent-team.json object; returns (errors, warnings)."""
+    if not isinstance(data, dict):
+        return ([f"{PROJECT_CONFIG_FILENAME}: expected top-level JSON object, got {_describe_actual_type(data)}"], [])
+    errs: list[str] = []
+    warns: list[str] = []
+    for k in data:
+        if k not in PROJECT_CONFIG_ALLOWED_KEYS:
+            warns.append(f"{PROJECT_CONFIG_FILENAME}: unknown key '{k}'")
+    for cmd_key in PROJECT_COMMAND_KEYS:
+        if cmd_key in data:
+            errs.extend(validate_project_command(data[cmd_key], key=f"{PROJECT_CONFIG_FILENAME}.{cmd_key}"))
+    if "routing" in data:
+        errs.extend(validate_routing_config(data["routing"], prefix=f"{PROJECT_CONFIG_FILENAME}.routing"))
+    if "approval_gates" in data:
+        errs.extend(
+            validate_approval_gates_config(
+                data["approval_gates"],
+                prefix=f"{PROJECT_CONFIG_FILENAME}.approval_gates",
+                reject_unknown_keys=True,
+            )
+        )
+    if "max_cycles" in data:
+        errs.extend(
+            validate_positive_int_config(
+                data["max_cycles"],
+                key=f"{PROJECT_CONFIG_FILENAME}.max_cycles",
+                min_value=1,
+            )
+        )
+    if "stale_days" in data:
+        errs.extend(
+            validate_positive_int_config(
+                data["stale_days"],
+                key=f"{PROJECT_CONFIG_FILENAME}.stale_days",
+                min_value=STALE_DAYS_MIN,
+                max_value=STALE_DAYS_MAX,
+            )
+        )
+    if "context_budget_bytes" in data:
+        errs.extend(
+            validate_positive_int_config(
+                data["context_budget_bytes"],
+                key=f"{PROJECT_CONFIG_FILENAME}.context_budget_bytes",
+                min_value=CONTEXT_BUDGET_MIN_BYTES,
+                max_value=CONTEXT_BUDGET_MAX_BYTES,
+            )
+        )
+    return errs, warns
+
+
+def load_project_config(root: Path) -> ProjectConfigLoadResult:
+    """Strictly read-only loader for <root>/.agent-team.json. Never executes commands,
+    never acquires board locks, never raises on missing/malformed files."""
+    cfg_path = root / PROJECT_CONFIG_FILENAME
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open(str(cfg_path), flags)
+        except FileNotFoundError:
+            return ProjectConfigLoadResult(
+                path=cfg_path, exists=False, status="missing", data={}, errors=[], warnings=[]
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                err_msg = f"{PROJECT_CONFIG_FILENAME}: symlinks are not allowed"
+            elif isinstance(exc, IsADirectoryError):
+                err_msg = f"{PROJECT_CONFIG_FILENAME}: expected regular file, got directory"
+            else:
+                err_msg = f"{PROJECT_CONFIG_FILENAME}: unreadable ({exc})"
+            return ProjectConfigLoadResult(
+                path=cfg_path,
+                exists=True,
+                status="malformed",
+                data={},
+                errors=[err_msg],
+                warnings=[],
+            )
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ProjectConfigLoadResult(
+                    path=cfg_path,
+                    exists=True,
+                    status="malformed",
+                    data={},
+                    errors=[f"{PROJECT_CONFIG_FILENAME}: expected regular file"],
+                    warnings=[],
+                )
+            with os.fdopen(fd, "rb") as fh:
+                fd = None
+                raw = fh.read(PROJECT_CONFIG_MAX_BYTES + 1)
+        except OSError as exc:
+            return ProjectConfigLoadResult(
+                path=cfg_path,
+                exists=True,
+                status="malformed",
+                data={},
+                errors=[f"{PROJECT_CONFIG_FILENAME}: unreadable ({exc})"],
+                warnings=[],
+            )
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(raw) > PROJECT_CONFIG_MAX_BYTES:
+        return ProjectConfigLoadResult(
+            path=cfg_path,
+            exists=True,
+            status="malformed",
+            data={},
+            errors=[f"{PROJECT_CONFIG_FILENAME}: exceeds {PROJECT_CONFIG_MAX_BYTES}-byte size limit"],
+            warnings=[],
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return ProjectConfigLoadResult(
+            path=cfg_path,
+            exists=True,
+            status="malformed",
+            data={},
+            errors=[f"{PROJECT_CONFIG_FILENAME}: invalid UTF-8 ({exc.reason})"],
+            warnings=[],
+        )
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return ProjectConfigLoadResult(
+            path=cfg_path,
+            exists=True,
+            status="malformed",
+            data={},
+            errors=[f"{PROJECT_CONFIG_FILENAME}: invalid JSON ({exc.msg} at line {exc.lineno}, col {exc.colno})"],
+            warnings=[],
+        )
+    if not isinstance(parsed, dict):
+        return ProjectConfigLoadResult(
+            path=cfg_path,
+            exists=True,
+            status="malformed",
+            data={},
+            errors=[f"{PROJECT_CONFIG_FILENAME}: expected top-level JSON object, got {_describe_actual_type(parsed)}"],
+            warnings=[],
+        )
+    errs, warns = validate_project_config_dict(parsed)
+    return ProjectConfigLoadResult(
+        path=cfg_path,
+        exists=True,
+        status="malformed" if errs else "ok",
+        data=parsed,
+        errors=errs,
+        warnings=warns,
+    )
+
+
+def _valid_int_in_range(value: Any, min_value: int, max_value: int | None = None) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        return False
+    if max_value is not None and value > max_value:
+        return False
+    return True
+
+
+def effective_routing(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+    *,
+    canonical_source: bool = False,
+) -> dict[str, tuple[str, str]]:
+    """role -> (tier, source).
+    Precedence: board.json > .agent-team.json > built-in defaults.
+    canonical_source=False (default, cmd_route compat): source in {"config", "project_file", "default"}.
+    canonical_source=True (config show): source in {"board", "project_file", "default"}."""
+    config = board.get("config")
+    board_routing = config.get("routing") if isinstance(config, dict) else None
+    if not isinstance(board_routing, dict):
+        board_routing = {}
+    proj_routing = project_cfg.get("routing") if isinstance(project_cfg, dict) else None
+    if not isinstance(proj_routing, dict):
+        proj_routing = {}
+    board_src = "board" if canonical_source else "config"
+    result: dict[str, tuple[str, str]] = {}
+    for role in ROUTABLE_ROLES:
+        b_tier = board_routing.get(role)
+        if isinstance(b_tier, str) and b_tier in MODEL_TIERS:
+            result[role] = (b_tier, board_src)
+            continue
+        p_tier = proj_routing.get(role)
+        if isinstance(p_tier, str) and p_tier in MODEL_TIERS:
+            result[role] = (p_tier, "project_file")
+            continue
+        result[role] = (DEFAULT_ROUTING[role], "default")
     return result
+
+
+def effective_approval_gates_with_sources(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> dict[str, tuple[list[str], str]]:
+    """{"pause": ([...], source), "auto": ([...], source)} with 3-layer precedence
+    (board > project_file > default), order-preserving dedupe, and fail-closed overlap stripping."""
+    config = board.get("config")
+    board_gates = config.get("approval_gates") if isinstance(config, dict) else None
+    if not isinstance(board_gates, dict):
+        board_gates = {}
+    proj_gates = project_cfg.get("approval_gates") if isinstance(project_cfg, dict) else None
+    if not isinstance(proj_gates, dict):
+        proj_gates = {}
+    result: dict[str, tuple[list[str], str]] = {}
+    for key in ("pause", "auto"):
+        b_val = board_gates.get(key)
+        if _valid_gate_list(b_val):
+            result[key] = (list(dict.fromkeys(b_val)), "board")
+            continue
+        p_val = proj_gates.get(key)
+        if _valid_gate_list(p_val):
+            result[key] = (list(dict.fromkeys(p_val)), "project_file")
+            continue
+        result[key] = (list(DEFAULT_APPROVAL_GATES[key]), "default")
+    # Fail-closed invariant: pause ∩ auto = ∅ (raw config overlap is still flagged by audit).
+    pause_set = set(result["pause"][0])
+    auto_list, auto_src = result["auto"]
+    result["auto"] = ([g for g in auto_list if g not in pause_set], auto_src)
+    return result
+
+
+def effective_approval_gates(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """{"pause": [...], "auto": [...]}; 3-layer fallback (board > project_file > default)."""
+    resolved = effective_approval_gates_with_sources(board, project_cfg)
+    return {"pause": resolved["pause"][0], "auto": resolved["auto"][0]}
+
+
+def effective_max_cycles(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> tuple[int, str]:
+    config = board.get("config")
+    b_val = config.get("max_cycles") if isinstance(config, dict) else None
+    if _valid_int_in_range(b_val, 1):
+        return b_val, "board"
+    p_val = project_cfg.get("max_cycles") if isinstance(project_cfg, dict) else None
+    if _valid_int_in_range(p_val, 1):
+        return p_val, "project_file"
+    return DEFAULT_MAX_CYCLES, "default"
+
+
+def effective_stale_days(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> tuple[int, str]:
+    config = board.get("config")
+    b_val = config.get("stale_days") if isinstance(config, dict) else None
+    if _valid_int_in_range(b_val, STALE_DAYS_MIN, STALE_DAYS_MAX):
+        return b_val, "board"
+    p_val = project_cfg.get("stale_days") if isinstance(project_cfg, dict) else None
+    if _valid_int_in_range(p_val, STALE_DAYS_MIN, STALE_DAYS_MAX):
+        return p_val, "project_file"
+    return DEFAULT_STALE_DAYS, "default"
+
+
+def effective_context_budget_bytes(
+    board: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> tuple[int, str]:
+    config = board.get("config")
+    b_val = config.get("context_budget_bytes") if isinstance(config, dict) else None
+    if _valid_int_in_range(b_val, CONTEXT_BUDGET_MIN_BYTES, CONTEXT_BUDGET_MAX_BYTES):
+        return b_val, "board"
+    p_val = project_cfg.get("context_budget_bytes") if isinstance(project_cfg, dict) else None
+    if _valid_int_in_range(p_val, CONTEXT_BUDGET_MIN_BYTES, CONTEXT_BUDGET_MAX_BYTES):
+        return p_val, "project_file"
+    return DEFAULT_CONTEXT_BUDGET_BYTES, "default"
+
+
+def _effective_project_command(
+    project_cfg: dict[str, Any] | None,
+    key: str,
+) -> tuple[str | list[str] | None, str]:
+    """Return display-only command metadata from .agent-team.json (never executed)."""
+    if isinstance(project_cfg, dict) and key in project_cfg and project_cfg[key] is not None:
+        val = project_cfg[key]
+        if not validate_project_command(val, key=key):
+            return (list(val) if isinstance(val, list) else val, "project_file")
+    return None, "default"
 
 
 def _ticket_gates(ticket: dict[str, Any]) -> list[str]:
@@ -771,22 +1213,30 @@ def _user_approved_gates(ticket: dict[str, Any]) -> dict[str, str]:
     return approved
 
 
-def pending_pause_gates(board: dict[str, Any], ticket: dict[str, Any]) -> list[str]:
+def pending_pause_gates(
+    board: dict[str, Any],
+    ticket: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> list[str]:
     """Tagged gates (in ticket order) that are NOT in effective auto list and have no
     gate_approvals entry with actor == "user". Tolerates absent/malformed lists (-> [])."""
-    auto = set(effective_approval_gates(board)["auto"])
+    auto = set(effective_approval_gates(board, project_cfg)["auto"])
     approved = _user_approved_gates(ticket)
     return [g for g in _ticket_gates(ticket) if g not in auto and g not in approved]
 
 
-def compute_next_step(board: dict[str, Any], ticket: dict[str, Any]) -> dict[str, Any]:
+def compute_next_step(
+    board: dict[str, Any],
+    ticket: dict[str, Any],
+    project_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Pure extraction of the next-step decision tree + ADR-003 §2.7 additions.
     cmd_next_step and cmd_brief MUST both call this; no duplicated routing logic."""
     status = ticket["status"]
     tid = ticket["id"]
     blockers = unresolved_blockers(board, ticket)
     is_terminal = status in TERMINAL_STATUSES
-    pending = [] if is_terminal else pending_pause_gates(board, ticket)
+    pending = [] if is_terminal else pending_pause_gates(board, ticket, project_cfg)
 
     if ticket.get("arch_required") or ticket["type"] in ("feature", "architecture"):
         tier = "full"
@@ -887,7 +1337,7 @@ def compute_next_step(board: dict[str, Any], ticket: dict[str, Any]) -> dict[str
     else:
         step = mk("none", "terminal", f"Ticket is in terminal status '{status}'.", None)
 
-    routing = effective_routing(board)
+    routing = effective_routing(board, project_cfg)
     step["model_tier"] = routing[step["next_role"]][0] if step["next_role"] in routing else None
     step["human_approval_required"] = bool(pending) and not is_terminal
     step["pending_gates"] = list(pending)
@@ -1109,9 +1559,14 @@ def cmd_init(args: argparse.Namespace, root: Path) -> None:
     if args.max_cycles is not None:
         validate_max_cycles(args.max_cycles)
 
+    project_cfg = load_project_config(root).data
     sdir = state_dir_for(root)
     board_path = sdir / "board.json"
-    initial_max_cycles = args.max_cycles if args.max_cycles is not None else DEFAULT_MAX_CYCLES
+    initial_max_cycles = (
+        args.max_cycles
+        if args.max_cycles is not None
+        else effective_max_cycles({"config": {}}, project_cfg)[0]
+    )
     with locked_board(
         root,
         create_if_missing=True,
@@ -1144,6 +1599,7 @@ def cmd_init(args: argparse.Namespace, root: Path) -> None:
 
 def cmd_status(args: argparse.Namespace, root: Path) -> None:
     board = load_board_readonly(root)
+    project_cfg = load_project_config(root).data
     by_status: dict[str, int] = {}
     for t in board["tickets"]:
         by_status[t["status"]] = by_status.get(t["status"], 0) + 1
@@ -1155,7 +1611,7 @@ def cmd_status(args: argparse.Namespace, root: Path) -> None:
     ]
     awaiting_approval = sum(
         1 for t in board["tickets"]
-        if isinstance(t.get("status"), str) and t["status"] in ACTIVE_STATUSES and t.get("gates") and pending_pause_gates(board, t)
+        if isinstance(t.get("status"), str) and t["status"] in ACTIVE_STATUSES and t.get("gates") and pending_pause_gates(board, t, project_cfg)
     )
     summary = {
         "project": board["project"],
@@ -1345,7 +1801,8 @@ def cmd_ticket_show(args: argparse.Namespace, root: Path) -> None:
         print(f"  Latest QA ({lq['id']}, r{lq['code_revision']}): {lq['verdict'].upper()} — {lq['summary']}")
     tagged = _ticket_gates(ticket)
     if tagged:
-        pending = pending_pause_gates(board, ticket)
+        project_cfg = load_project_config(root).data
+        pending = pending_pause_gates(board, ticket, project_cfg)
         print(f"  Gates: {', '.join(tagged)} (pending human approval: {', '.join(pending) or 'none'})")
 
 
@@ -1380,6 +1837,9 @@ def _user_flag_violations(args: argparse.Namespace) -> list[str]:
         "--link-adr": args.link_adr,
         "--add-failed-attempt": getattr(args, "add_failed_attempt", None),
         "--add-gate": getattr(args, "add_gate", None),
+        "--payload-bytes": getattr(args, "payload_bytes", None) is not None,
+        "--payload-kind": getattr(args, "payload_kind", None) is not None,
+        "--payload-role": getattr(args, "payload_role", None) is not None,
     }
     return [flag for flag, value in checks.items() if value]
 
@@ -1414,6 +1874,8 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
     if raw_attempts:
         validate_actor(args.actor, FAILED_ATTEMPT_ACTORS, "record failed attempts")
         clean_attempts = [scrub_write_text(a, "add_failed_attempt", multiline=False) for a in raw_attempts]
+    payload = _parse_payload_args(args, default_role=args.actor)
+    project_cfg = load_project_config(root).data
 
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
@@ -1514,7 +1976,7 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
                 {"at": stamp, "actor": args.actor, "revision": rev, "summary": summary},
             )
             changes.append("failed_attempt+1")
-        gate_policy = effective_approval_gates(board)
+        gate_policy = effective_approval_gates(board, project_cfg)
         auto_gates = set(gate_policy["auto"])
         known_gates = set(gate_policy["pause"]) | auto_gates
         for raw_gate in getattr(args, "add_gate", None) or []:
@@ -1551,18 +2013,25 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
             ticket["gates"] = [g for g in ticket["gates"] if g != gate]
             changes.append(f"gate-={gate}")
 
+        if payload is not None:
+            changes.append(f"payload_bytes={payload[0]}({payload[1]})")
+
         if not changes:
             raise BoardError("No updates specified.")
 
         now = utc_now()
         ticket["updated_at"] = now
-        ticket["history"].append({
+        raw_rev = ticket.get("code_revision", 0)
+        rev_int = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0 else 0
+        hist_entry: dict[str, Any] = {
             "timestamp": now,
             "actor": args.actor,
             "event": "updated",
             "status": ticket["status"],
             "note": ", ".join(changes),
-        })
+        }
+        _attach_payload(hist_entry, payload, rev_int)
+        ticket["history"].append(hist_entry)
         dirty[0] = True
     if args.json:
         emit(ticket, True)
@@ -1575,6 +2044,8 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, TRANSITION_ROLES[target], f"transition a ticket to '{target}'")
     clean_note = scrub_write_text(args.note or "", "note", multiline=True)
     clean_reason = scrub_write_text(args.reason or "", "reason", multiline=True)
+    payload = _parse_payload_args(args, default_role=args.actor)
+    project_cfg = load_project_config(root).data if target == "done" else None
 
     # Phase 1: commit transition under brief LOCK_EX; capture snapshot target and release lock before git.
     tid = ""
@@ -1647,7 +2118,7 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
                     f"Cannot close {ticket['id']} as 'done': malformed 'gates' field "
                     f"({_describe_actual_type(raw_gates)}). A human must inspect and repair or remove it."
                 )
-            pending_gates = pending_pause_gates(board, ticket)
+            pending_gates = pending_pause_gates(board, ticket, project_cfg)
             if pending_gates:
                 raise BoardError(
                     f"Cannot close {ticket['id']} as 'done': unapproved pause gate(s): {', '.join(pending_gates)}. "
@@ -1682,7 +2153,7 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
         note = clean_note
         if args.force and clean_reason:
             note = f"[FORCED: {clean_reason}] {note}".strip()
-        ticket["history"].append({
+        hist_entry: dict[str, Any] = {
             "timestamp": now,
             "actor": args.actor,
             "event": "transition",
@@ -1690,7 +2161,9 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
             "status": target,
             "code_revision": ticket["code_revision"],
             "note": note,
-        })
+        }
+        _attach_payload(hist_entry, payload, int(ticket["code_revision"]))
+        ticket["history"].append(hist_entry)
         tid = ticket["id"]
         new_rev = int(ticket["code_revision"])
         wt_path = ticket.get("worktree_path")
@@ -1778,8 +2251,9 @@ def cmd_ticket_next(args: argparse.Namespace, root: Path) -> None:
 def cmd_next_step(args: argparse.Namespace, root: Path) -> None:
     """Return the deterministic next role, recommended tier, and action for a ticket."""
     board = load_board_readonly(root)
+    project_cfg = load_project_config(root).data
     ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
-    step = compute_next_step(board, ticket)
+    step = compute_next_step(board, ticket, project_cfg)
 
     if args.json:
         emit(step, True)
@@ -1796,13 +2270,14 @@ def cmd_next_step(args: argparse.Namespace, root: Path) -> None:
             print(f"  Human approval required: {', '.join(step['pending_gates'])}")
 
 
-def _routing_rows(board: dict[str, Any]) -> list[dict[str, str]]:
-    eff = effective_routing(board)
+def _routing_rows(board: dict[str, Any], project_cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    eff = effective_routing(board, project_cfg)
     return [{"role": role, "tier": eff[role][0], "source": eff[role][1]} for role in AGENT_ROLES]
 
 
 def cmd_route(args: argparse.Namespace, root: Path) -> None:
     """Report (read-only) or set (coordinator/user) the model tier routed to each agent role."""
+    project_cfg = load_project_config(root).data
     if args.set:
         if args.actor not in ("coordinator", "user"):
             raise BoardError(
@@ -1831,10 +2306,10 @@ def cmd_route(args: argparse.Namespace, root: Path) -> None:
             for role, tier in updates:
                 routing[role] = tier
             dirty[0] = True
-            rows = _routing_rows(board)
+            rows = _routing_rows(board, project_cfg)
     else:
         board = load_board_readonly(root)
-        rows = _routing_rows(board)
+        rows = _routing_rows(board, project_cfg)
         if args.role:
             row = next(r for r in rows if r["role"] == args.role)
             if args.json:
@@ -1847,6 +2322,259 @@ def cmd_route(args: argparse.Namespace, root: Path) -> None:
     else:
         for row in rows:
             print(f"{row['role']}: {row['tier']} ({row['source']})")
+
+
+def _build_config_payload(
+    board: dict[str, Any],
+    project_res: ProjectConfigLoadResult,
+) -> dict[str, Any]:
+    """Assemble the canonical ADR-007 §2.6 JSON payload for `config show` and `config set`."""
+    project_cfg = project_res.data
+    mc_val, mc_src = effective_max_cycles(board, project_cfg)
+    sd_val, sd_src = effective_stale_days(board, project_cfg)
+    cb_val, cb_src = effective_context_budget_bytes(board, project_cfg)
+    routing = effective_routing(board, project_cfg, canonical_source=True)
+    gates = effective_approval_gates_with_sources(board, project_cfg)
+    tc_val, tc_src = _effective_project_command(project_cfg, "test_command")
+    ws_val, ws_src = _effective_project_command(project_cfg, "worktree_setup")
+    wc_val, wc_src = _effective_project_command(project_cfg, "worktree_cleanup")
+    return {
+        "schema_version": board["schema_version"],
+        "project_config": {
+            "path": PROJECT_CONFIG_FILENAME,
+            "exists": project_res.exists,
+            "status": project_res.status,
+            "errors": list(project_res.errors),
+        },
+        "effective": {
+            "max_cycles": {"value": mc_val, "source": mc_src},
+            "stale_days": {"value": sd_val, "source": sd_src},
+            "context_budget_bytes": {"value": cb_val, "source": cb_src},
+            "routing": {
+                role: {"value": tier, "source": src}
+                for role, (tier, src) in routing.items()
+            },
+            "approval_gates": {
+                "pause": {"value": gates["pause"][0], "source": gates["pause"][1]},
+                "auto": {"value": gates["auto"][0], "source": gates["auto"][1]},
+            },
+        },
+        "project_commands": {
+            "display_only": True,
+            "auto_execute": False,
+            "test_command": {"value": tc_val, "source": tc_src},
+            "worktree_setup": {"value": ws_val, "source": ws_src},
+            "worktree_cleanup": {"value": wc_val, "source": wc_src},
+        },
+    }
+
+
+def _print_config_payload(payload: dict[str, Any]) -> None:
+    pc = payload["project_config"]
+    eff = payload["effective"]
+    cmds = payload["project_commands"]
+    print(f"Project config ({pc['path']}): {pc['status']}")
+    for err in pc["errors"]:
+        print(f"  ERROR: {err}")
+    print(f"max_cycles: {eff['max_cycles']['value']} [{eff['max_cycles']['source']}]")
+    print(f"stale_days: {eff['stale_days']['value']} [{eff['stale_days']['source']}]")
+    print(f"context_budget_bytes: {eff['context_budget_bytes']['value']} [{eff['context_budget_bytes']['source']}]")
+    print("routing:")
+    for role in ROUTABLE_ROLES:
+        r = eff["routing"][role]
+        print(f"  {role}: {r['value']} [{r['source']}]")
+    print("approval_gates:")
+    for k in ("pause", "auto"):
+        g = eff["approval_gates"][k]
+        print(f"  {k}: {', '.join(g['value'])} [{g['source']}]")
+    print("Project commands (display-only, never auto-executed):")
+    for k in PROJECT_COMMAND_KEYS:
+        entry = cmds[k]
+        val = entry["value"]
+        if isinstance(val, list):
+            clean_val = [
+                normalize_single_line(redact_secrets(item)) if isinstance(item, str) else item
+                for item in val
+            ]
+            val_str = json.dumps(clean_val)
+        elif isinstance(val, str):
+            val_str = normalize_single_line(redact_secrets(val)) or "unset"
+        else:
+            val_str = "unset"
+        print(f"  {k}: {val_str} [{entry['source']}]")
+
+
+def cmd_config_show(args: argparse.Namespace, root: Path) -> None:
+    """Strictly read-only display of effective workflow configuration and sources (ADR-007 §2.6)."""
+    board = load_board_readonly(root)
+    project_res = load_project_config(root)
+    payload = _build_config_payload(board, project_res)
+    if args.json:
+        emit(payload, True)
+    else:
+        _print_config_payload(payload)
+
+
+def _project_gate_fallbacks(project_cfg: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    proj_gates = project_cfg.get("approval_gates") if isinstance(project_cfg, dict) else None
+    if not isinstance(proj_gates, dict):
+        proj_gates = {}
+    fb_pause = proj_gates["pause"] if _valid_gate_list(proj_gates.get("pause")) else DEFAULT_APPROVAL_GATES["pause"]
+    fb_auto = proj_gates["auto"] if _valid_gate_list(proj_gates.get("auto")) else DEFAULT_APPROVAL_GATES["auto"]
+    return fb_pause, fb_auto
+
+
+def cmd_config_set(args: argparse.Namespace, root: Path) -> None:
+    """Safely mutate board['config'] under LOCK_EX with copy-on-write validation (ADR-007 §2.6)."""
+    if args.actor not in CONFIG_SET_ALLOWED_ACTORS:
+        raise BoardError(
+            f"Role '{args.actor}' is not permitted to run `config set`. Allowed roles: coordinator, user."
+        )
+    key = args.key.strip()
+    if key in PROJECT_COMMAND_KEYS:
+        raise BoardError(
+            f"{key} is a project-file-only display command; edit {PROJECT_CONFIG_FILENAME} directly."
+        )
+
+    scalar_keys = {"max_cycles", "stale_days", "context_budget_bytes"}
+    valid_key = key in (scalar_keys | {"routing", "approval_gates", "approval_gates.pause", "approval_gates.auto"})
+    routing_role: str | None = None
+    if not valid_key and key.startswith("routing."):
+        candidate_role = key.split(".", 1)[1]
+        if candidate_role in ROUTABLE_ROLES:
+            valid_key = True
+            routing_role = candidate_role
+    if not valid_key:
+        raise BoardError(
+            f"Unsupported config key '{key}'. Allowed keys: max_cycles, stale_days, context_budget_bytes, "
+            f"routing, routing.<role>, approval_gates, approval_gates.pause, approval_gates.auto."
+        )
+
+    try:
+        parsed_value = json.loads(args.value)
+    except json.JSONDecodeError as exc:
+        raise BoardError(f"Invalid JSON value for '{key}': {exc.msg}.") from exc
+
+    if key == "max_cycles" and parsed_value is None:
+        raise BoardError("config.max_cycles cannot be null; expected integer >= 1.")
+
+    project_res = load_project_config(root)
+    fb_pause, fb_auto = _project_gate_fallbacks(project_res.data)
+
+    with locked_board(root) as (board, dirty):
+        candidate = copy.deepcopy(board["config"])
+
+        if key == "max_cycles":
+            candidate["max_cycles"] = parsed_value
+        elif key in ("stale_days", "context_budget_bytes"):
+            if parsed_value is None:
+                candidate.pop(key, None)
+            else:
+                candidate[key] = parsed_value
+        elif key == "routing":
+            if parsed_value is None:
+                candidate.pop("routing", None)
+            else:
+                candidate["routing"] = parsed_value
+        elif routing_role is not None:
+            if "routing" in candidate and not isinstance(candidate["routing"], dict):
+                raise BoardError(
+                    "config.routing is malformed (not an object); repair board.json (see `audit`) first."
+                )
+            if parsed_value is None:
+                if isinstance(candidate.get("routing"), dict):
+                    candidate["routing"].pop(routing_role, None)
+                    if not candidate["routing"]:
+                        candidate.pop("routing", None)
+            else:
+                candidate.setdefault("routing", {})[routing_role] = parsed_value
+        elif key == "approval_gates":
+            if parsed_value is None:
+                candidate.pop("approval_gates", None)
+            else:
+                candidate["approval_gates"] = parsed_value
+        elif key in ("approval_gates.pause", "approval_gates.auto"):
+            subkey = key.split(".", 1)[1]
+            if "approval_gates" in candidate and not isinstance(candidate["approval_gates"], dict):
+                raise BoardError(
+                    "config.approval_gates is malformed (not an object); repair board.json (see `audit`) first."
+                )
+            if parsed_value is None:
+                if isinstance(candidate.get("approval_gates"), dict):
+                    candidate["approval_gates"].pop(subkey, None)
+                    if not candidate["approval_gates"]:
+                        candidate.pop("approval_gates", None)
+            else:
+                candidate.setdefault("approval_gates", {})[subkey] = parsed_value
+
+        # Validate full candidate config using shared validators before committing.
+        errs: list[str] = []
+        errs.extend(validate_positive_int_config(candidate.get("max_cycles"), key="config.max_cycles", min_value=1))
+        if "stale_days" in candidate:
+            errs.extend(
+                validate_positive_int_config(
+                    candidate["stale_days"],
+                    key="config.stale_days",
+                    min_value=STALE_DAYS_MIN,
+                    max_value=STALE_DAYS_MAX,
+                )
+            )
+        if "context_budget_bytes" in candidate:
+            errs.extend(
+                validate_positive_int_config(
+                    candidate["context_budget_bytes"],
+                    key="config.context_budget_bytes",
+                    min_value=CONTEXT_BUDGET_MIN_BYTES,
+                    max_value=CONTEXT_BUDGET_MAX_BYTES,
+                )
+            )
+        if "routing" in candidate:
+            errs.extend(validate_routing_config(candidate["routing"], prefix="config.routing"))
+        if "approval_gates" in candidate:
+            # Explicit cross-layer overlap guard for approval_gates.auto per ADR-007 §2.6.
+            cand_gates = candidate["approval_gates"]
+            if (
+                isinstance(cand_gates, dict)
+                and key in ("approval_gates", "approval_gates.auto")
+                and _valid_gate_list(cand_gates.get("auto"))
+            ):
+                eff_pause = (
+                    cand_gates["pause"]
+                    if "pause" in cand_gates and _valid_gate_list(cand_gates.get("pause"))
+                    else fb_pause
+                )
+                auto_overlap = sorted(set(cand_gates["auto"]) & set(eff_pause))
+                if auto_overlap:
+                    errs.append(
+                        f"Cannot place pause gate(s) in approval_gates.auto: {', '.join(auto_overlap)}. "
+                        f"Remove from approval_gates.pause first."
+                    )
+            gate_errs = validate_approval_gates_config(
+                cand_gates,
+                prefix="config.approval_gates",
+                fallback_pause=fb_pause,
+                fallback_auto=fb_auto,
+                reject_unknown_keys=True,
+            )
+            for ge in gate_errs:
+                if "gate(s) in both pause and auto:" in ge and any(
+                    e.startswith("Cannot place pause gate(s) in approval_gates.auto:") for e in errs
+                ):
+                    continue
+                errs.append(ge)
+
+        if errs:
+            raise BoardError("; ".join(errs))
+
+        board["config"] = candidate
+        dirty[0] = True
+        payload = _build_config_payload(board, project_res)
+
+    if args.json:
+        emit(payload, True)
+    else:
+        print(f"Updated config.{key} (actor={args.actor}).")
+        _print_config_payload(payload)
 
 
 def _is_valid_base_commit(base_commit: Any) -> bool:
@@ -2081,6 +2809,7 @@ def build_brief(
     ticket: dict[str, Any],
     repo_root: Path,
     max_bytes: int = BRIEF_DEFAULT_MAX_BYTES,
+    project_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build compact JSON and byte-capped Markdown handoff capsules (ADR-003 §2.9)."""
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < BRIEF_MIN_MAX_BYTES:
@@ -2122,7 +2851,7 @@ def build_brief(
     branch = ticket_branch or git_branch_clean or None
     all_changed_files = [scrub_str(p) for p in git_state["changed_files"]]
 
-    step = compute_next_step(board, ticket)
+    step = compute_next_step(board, ticket, project_cfg)
 
     truncated = False
 
@@ -2342,14 +3071,20 @@ def build_brief(
 
 def cmd_brief(args: argparse.Namespace, root: Path) -> None:
     """Emit a compact, read-only handoff capsule for a ticket (ADR-003 §2.9)."""
-    if args.max_bytes < BRIEF_MIN_MAX_BYTES:
+    if args.max_bytes is not None and args.max_bytes < BRIEF_MIN_MAX_BYTES:
         raise BoardError(
             f"Invalid --max-bytes {args.max_bytes}: must be >= {BRIEF_MIN_MAX_BYTES}."
         )
     # Release LOCK_SH before build_brief invokes git so slow git never blocks writers.
     board = load_board_readonly(root)
+    project_cfg = load_project_config(root).data
     ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
-    brief = build_brief(board, ticket, root, args.max_bytes)
+    max_bytes = (
+        args.max_bytes
+        if args.max_bytes is not None
+        else effective_context_budget_bytes(board, project_cfg)[0]
+    )
+    brief = build_brief(board, ticket, root, max_bytes, project_cfg=project_cfg)
     if args.json:
         emit(brief["json"], True)
     else:
@@ -3120,6 +3855,8 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
         }
         for f in raw_findings
     ]
+    payload = _parse_payload_args(args, default_role=args.actor)
+    project_cfg = load_project_config(root).data
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         if ticket["status"] != "in_review":
@@ -3160,7 +3897,7 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
             review["diff_range"] = diff_range
         board["reviews"].append(review)
 
-        max_cycles = int(board["config"].get("max_cycles", 3))
+        max_cycles = effective_max_cycles(board, project_cfg)[0]
         if args.verdict == "approve":
             ticket["status"] = "in_qa"
             ticket["owner"] = "qa"
@@ -3172,7 +3909,7 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
                 ticket["escalation_required"] = True
 
         ticket["updated_at"] = now
-        ticket["history"].append({
+        hist_entry: dict[str, Any] = {
             "timestamp": now,
             "actor": args.actor,
             "event": "code_review",
@@ -3181,7 +3918,9 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
             "verdict": args.verdict,
             "status": ticket["status"],
             "note": clean_summary,
-        })
+        }
+        _attach_payload(hist_entry, payload, rev)
+        ticket["history"].append(hist_entry)
         dirty[0] = True
 
     result = {"review": review, "ticket_status": ticket["status"], "escalation_required": ticket["escalation_required"]}
@@ -3244,6 +3983,8 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
         for c in raw_checks
     ]
     clean_commands = [scrub_write_text(c, "command", multiline=False) for c in (args.qa_commands or [])]
+    payload = _parse_payload_args(args, default_role=args.actor)
+    project_cfg = load_project_config(root).data
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         if ticket["status"] != "in_qa":
@@ -3273,7 +4014,7 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
         }
         board["qa_runs"].append(qa_run)
 
-        max_cycles = int(board["config"].get("max_cycles", 3))
+        max_cycles = effective_max_cycles(board, project_cfg)[0]
         auto_bug = None
         if args.verdict == "pass":
             ticket["status"] = "qa_passed"
@@ -3308,7 +4049,7 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
             ticket["owner"] = "coordinator"
 
         ticket["updated_at"] = now
-        ticket["history"].append({
+        hist_entry: dict[str, Any] = {
             "timestamp": now,
             "actor": args.actor,
             "event": "qa_run",
@@ -3317,7 +4058,9 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
             "verdict": args.verdict,
             "status": ticket["status"],
             "note": clean_summary,
-        })
+        }
+        _attach_payload(hist_entry, payload, rev)
+        ticket["history"].append(hist_entry)
         dirty[0] = True
 
     result = {
@@ -3341,12 +4084,14 @@ def cmd_message_log(args: argparse.Namespace, root: Path) -> None:
         if args.ref is not None
         else None
     )
+    payload = _parse_payload_args(args, default_role=args.to_role)
+    if payload is not None and not args.ticket:
+        raise BoardError("--payload-bytes on message log requires --ticket.")
     with locked_board(root) as (board, dirty):
-        if args.ticket:
-            find_by_id(board["tickets"], args.ticket, "Ticket")
+        ticket = find_by_id(board["tickets"], args.ticket, "Ticket") if args.ticket else None
         now = utc_now()
         mid = next_id(board, "message", "MSG")
-        msg = {
+        msg: dict[str, Any] = {
             "id": mid,
             "timestamp": now,
             "from_role": args.from_role,
@@ -3356,7 +4101,26 @@ def cmd_message_log(args: argparse.Namespace, root: Path) -> None:
             "ref": clean_ref,
             "summary": clean_summary,
         }
+        if payload is not None:
+            msg["payload_bytes"] = payload[0]
+            msg["payload_kind"] = payload[1]
+            msg["payload_role"] = payload[2]
         board["messages"].append(msg)
+        if payload is not None and ticket is not None:
+            raw_rev = ticket.get("code_revision", 0)
+            rev_int = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0 else 0
+            hist_entry: dict[str, Any] = {
+                "timestamp": now,
+                "actor": args.from_role,
+                "event": "context_handoff",
+                "message_id": mid,
+                "status": ticket["status"],
+                "code_revision": rev_int,
+                "note": clean_summary,
+            }
+            _attach_payload(hist_entry, payload, rev_int)
+            ticket["history"].append(hist_entry)
+            ticket["updated_at"] = now
         dirty[0] = True
     if args.json:
         emit(msg, True)
@@ -3385,10 +4149,41 @@ def cmd_message_list(args: argparse.Namespace, root: Path) -> None:
         print(f"{m['id']} | {m['timestamp']} | {m['from_role']} -> {m['to_role']} [{m['intent']}]{t_part}: {m['summary']}")
 
 
-def cmd_audit(args: argparse.Namespace, root: Path) -> None:
-    board = load_board_readonly(root)
+def _ticket_last_activity(ticket: dict[str, Any]) -> dt.datetime | None:
+    """Return latest valid UTC timestamp across ticket.updated_at and history[*].timestamp (fallback created_at)."""
+    stamps: list[dt.datetime] = []
+    upd = _parse_ts(ticket.get("updated_at"))
+    if upd is not None:
+        stamps.append(upd)
+    raw_history = ticket.get("history")
+    if isinstance(raw_history, list):
+        for entry in raw_history:
+            if isinstance(entry, dict):
+                ts = _parse_ts(entry.get("timestamp"))
+                if ts is not None:
+                    stamps.append(ts)
+    if not stamps:
+        created = _parse_ts(ticket.get("created_at"))
+        if created is not None:
+            stamps.append(created)
+    return max(stamps) if stamps else None
+
+
+def audit_board(
+    board: dict[str, Any],
+    *,
+    now: dt.datetime | None = None,
+    project_res: ProjectConfigLoadResult | None = None,
+) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
+    ref_now = now if now is not None else _utc_now_dt()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+    project_cfg = project_res.data if project_res is not None else None
+    if project_res is not None and project_res.exists:
+        errors.extend(project_res.errors)
+        warnings.extend(project_res.warnings)
 
     loaded_major, loaded_minor = parse_schema_version(board["schema_version"])
     current_major, current_minor = parse_schema_version(SCHEMA_VERSION)
@@ -3402,23 +4197,46 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
     if "max_cycles" not in config:
         errors.append("config.max_cycles: missing required integer >= 1")
     else:
-        max_cycles = config["max_cycles"]
-        if isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 1:
-            errors.append(
-                f"config.max_cycles: expected integer >= 1, got {max_cycles!r} ({type(max_cycles).__name__})"
-            )
+        errors.extend(validate_positive_int_config(config["max_cycles"], key="config.max_cycles", min_value=1))
 
-    # ADR-003 §2.10: optional config.routing
-    if "routing" in config:
-        routing_cfg = config["routing"]
-        if not isinstance(routing_cfg, dict):
-            errors.append(f"config.routing: expected object, got {_describe_actual_type(routing_cfg)}")
+    # TKT-018 / ADR-007: optional config.stale_days (effective 3-layer fallback)
+    stale_days: int | None
+    if "stale_days" in config:
+        sd_errs = validate_positive_int_config(
+            config["stale_days"],
+            key="config.stale_days",
+            min_value=STALE_DAYS_MIN,
+            max_value=STALE_DAYS_MAX,
+        )
+        if sd_errs:
+            errors.extend(sd_errs)
+            stale_days = None
         else:
-            for r_role, r_tier in routing_cfg.items():
-                if r_role not in ROUTABLE_ROLES:
-                    errors.append(f"config.routing: unknown role '{r_role}'")
-                elif not isinstance(r_tier, str) or r_tier not in MODEL_TIERS:
-                    errors.append(f"config.routing.{r_role}: invalid tier '{r_tier}'")
+            stale_days = config["stale_days"]
+    else:
+        stale_days = effective_stale_days(board, project_cfg)[0]
+
+    # TKT-023 / ADR-007: optional config.context_budget_bytes (warns only when explicitly configured in board or project file)
+    context_budget_bytes: int | None = None
+    if "context_budget_bytes" in config:
+        cb_errs = validate_positive_int_config(
+            config["context_budget_bytes"],
+            key="config.context_budget_bytes",
+            min_value=CONTEXT_BUDGET_MIN_BYTES,
+            max_value=CONTEXT_BUDGET_MAX_BYTES,
+        )
+        if cb_errs:
+            errors.extend(cb_errs)
+        else:
+            context_budget_bytes = config["context_budget_bytes"]
+    else:
+        eff_cb, eff_cb_src = effective_context_budget_bytes(board, project_cfg)
+        if eff_cb_src == "project_file":
+            context_budget_bytes = eff_cb
+
+    # ADR-003 §2.10 / ADR-007: optional config.routing (reusing shared validator)
+    if "routing" in config:
+        errors.extend(validate_routing_config(config["routing"], prefix="config.routing"))
 
     for counter_key, counter_val in board["counters"].items():
         if isinstance(counter_val, bool) or not isinstance(counter_val, int) or counter_val < 0:
@@ -3536,26 +4354,18 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
             errors.append(f"Dependency cycle detected involving {tid}")
             break
 
-    # ADR-003 §2.10: optional config.approval_gates and per-ticket gates / approvals
+    # ADR-003 §2.10 / ADR-007: optional config.approval_gates and per-ticket gates / approvals
     if "approval_gates" in config:
-        gates_cfg = config["approval_gates"]
-        if not isinstance(gates_cfg, dict):
-            errors.append(f"config.approval_gates: expected object, got {_describe_actual_type(gates_cfg)}")
-        else:
-            for key in ("pause", "auto"):
-                if key not in gates_cfg:
-                    continue
-                if not _valid_gate_list(gates_cfg[key]):
-                    errors.append(
-                        f"config.approval_gates.{key}: expected list of gate names matching {GATE_NAME_RE.pattern}"
-                    )
-                elif len(set(gates_cfg[key])) != len(gates_cfg[key]):
-                    errors.append(f"config.approval_gates.{key}: duplicate gate names")
-            if _valid_gate_list(gates_cfg.get("pause")) and _valid_gate_list(gates_cfg.get("auto")):
-                overlap = sorted(set(gates_cfg["pause"]) & set(gates_cfg["auto"]))
-                if overlap:
-                    errors.append(f"config.approval_gates: gate(s) in both pause and auto: {', '.join(overlap)}")
-    gate_policy = effective_approval_gates(board)
+        fb_pause, fb_auto = _project_gate_fallbacks(project_cfg)
+        errors.extend(
+            validate_approval_gates_config(
+                config["approval_gates"],
+                prefix="config.approval_gates",
+                fallback_pause=fb_pause,
+                fallback_auto=fb_auto,
+            )
+        )
+    gate_policy = effective_approval_gates(board, project_cfg)
     known_gates = set(gate_policy["pause"]) | set(gate_policy["auto"])
     for t in valid_tickets:
         tid = t["id"]
@@ -3599,12 +4409,62 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
                             seen_user_approvals.add(g)
                     if valid_gate_name and g not in tagged:
                         warnings.append(f"{tid}: gate approval for '{g}' which is not currently tagged")
-        pending = pending_pause_gates(board, t)
+        pending = pending_pause_gates(board, t, project_cfg)
         t_status = t.get("status")
         if pending and t_status == "done":
             errors.append(f"{tid}: closed as done with unapproved pause gate(s): {', '.join(pending)}")
         elif pending and isinstance(t_status, str) and t_status in ACTIVE_STATUSES:
             warnings.append(f"{tid}: awaiting human approval for {', '.join(pending)}")
+
+        # TKT-018: stale active-ticket warning (exempting intake/backlog/done/wont_fix and tickets awaiting human approval)
+        if (
+            stale_days is not None
+            and isinstance(t_status, str)
+            and t_status in ACTIVE_STATUSES
+            and t_status not in STALE_EXCLUDED_STATUSES
+        ):
+            awaiting_human = bool(pending) or t.get("human_approval_required") is True
+            if not awaiting_human:
+                last_ts = _ticket_last_activity(t)
+                if last_ts is not None and (ref_now - last_ts) > dt.timedelta(days=stale_days):
+                    last_str = last_ts.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    warnings.append(
+                        f"{tid}: stale active ticket ({t_status}, untouched > {stale_days}d; last activity {last_str})"
+                    )
+
+        # TKT-023: validate recorded handoff payload_bytes on ticket history and warn if > config.context_budget_bytes
+        raw_hist = t.get("history")
+        if isinstance(raw_hist, list):
+            running_rev = 0
+            for idx, h in enumerate(raw_hist):
+                if not isinstance(h, dict):
+                    continue
+                h_rev = h.get("code_revision")
+                if isinstance(h_rev, int) and not isinstance(h_rev, bool) and h_rev >= 0:
+                    running_rev = h_rev
+                if "payload_bytes" not in h or h["payload_bytes"] is None:
+                    continue
+                pbytes = h["payload_bytes"]
+                if isinstance(pbytes, bool) or not isinstance(pbytes, int) or pbytes < 0:
+                    errors.append(
+                        f"{tid}: history[{idx}].payload_bytes must be a non-negative integer, "
+                        f"got {pbytes!r} ({type(pbytes).__name__})"
+                    )
+                    continue
+                pkind = h.get("payload_kind")
+                if pkind is not None and (not isinstance(pkind, str) or pkind not in CONTEXT_PAYLOAD_KINDS):
+                    errors.append(
+                        f"{tid}: history[{idx}].payload_kind invalid ({pkind!r}); "
+                        f"expected one of {', '.join(CONTEXT_PAYLOAD_KINDS)}"
+                    )
+                if context_budget_bytes is not None and pbytes > context_budget_bytes:
+                    kind_label = pkind if isinstance(pkind, str) and pkind else "handoff"
+                    raw_role = h.get("payload_role") or h.get("actor")
+                    role_label = raw_role if isinstance(raw_role, str) and raw_role.strip() else "unknown"
+                    warnings.append(
+                        f"{tid}: handoff payload ({kind_label}, role={role_label}, r{running_rev}) "
+                        f"is {pbytes} bytes > config.context_budget_bytes ({context_budget_bytes})"
+                    )
 
         # ADR-003 §2.10: optional ticket.failed_attempts
         raw_attempts = t.get("failed_attempts")
@@ -3734,17 +4594,27 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
     for coll_name in ("tickets", "requests", "adrs", "reviews", "qa_runs", "messages"):
         for item in valid_collections[coll_name]:
             _scan_strings(item, item["id"])
+    if project_res is not None and project_res.exists and isinstance(project_res.data, dict):
+        _scan_strings(project_res.data, PROJECT_CONFIG_FILENAME)
 
     open_reqs = [r["id"] for r in valid_requests if r.get("status") == "open"]
     if open_reqs:
         warnings.append(f"{len(open_reqs)} untriaged request(s) in PM inbox: {', '.join(open_reqs)}")
 
-    report = {
+    return {
         "ok": len(errors) == 0,
         "schema_version": board["schema_version"],
         "errors": errors,
         "warnings": warnings,
     }
+
+
+def cmd_audit(args: argparse.Namespace, root: Path) -> None:
+    board = load_board_readonly(root)
+    project_res = load_project_config(root)
+    report = audit_board(board, project_res=project_res)
+    errors = report["errors"]
+    warnings = report["warnings"]
     if args.json:
         emit(report, True)
     else:
@@ -3899,6 +4769,54 @@ def compute_metrics(board: dict[str, Any]) -> dict[str, Any]:
             wip[st] = wip.get(st, 0) + 1
     wip_by_status = {st: wip[st] for st in TICKET_STATUSES if st in wip}
 
+    # TKT-023: context budget aggregation across ticket history entries with payload_bytes
+    all_payload_bytes: list[int] = []
+    bytes_by_role: dict[str, list[int]] = {}
+    bytes_by_cycle: dict[int, list[int]] = {}
+    for t in tickets:
+        raw_history = t.get("history")
+        if not isinstance(raw_history, list):
+            continue
+        running_rev = 0
+        for h in raw_history:
+            if not isinstance(h, dict):
+                continue
+            h_rev = h.get("code_revision")
+            if isinstance(h_rev, int) and not isinstance(h_rev, bool) and h_rev >= 0:
+                running_rev = h_rev
+            if "payload_bytes" not in h or h["payload_bytes"] is None:
+                continue
+            pbytes = h["payload_bytes"]
+            if isinstance(pbytes, bool) or not isinstance(pbytes, int) or pbytes < 0:
+                continue
+            raw_role = h.get("payload_role") or h.get("actor")
+            role = raw_role if isinstance(raw_role, str) and raw_role.strip() else "unknown"
+            all_payload_bytes.append(pbytes)
+            bytes_by_role.setdefault(role, []).append(pbytes)
+            bytes_by_cycle.setdefault(running_rev, []).append(pbytes)
+
+    context_budget = {
+        "samples": len(all_payload_bytes),
+        "avg_bytes": _mean([float(v) for v in all_payload_bytes]),
+        "max_bytes": max(all_payload_bytes) if all_payload_bytes else None,
+        "by_role": {
+            role: {
+                "count": len(vals),
+                "avg_bytes": _mean([float(v) for v in vals]),
+                "max_bytes": max(vals),
+            }
+            for role, vals in sorted(bytes_by_role.items())
+        },
+        "by_cycle": {
+            f"r{rev}": {
+                "count": len(vals),
+                "avg_bytes": _mean([float(v) for v in vals]),
+                "max_bytes": max(vals),
+            }
+            for rev, vals in sorted(bytes_by_cycle.items())
+        },
+    }
+
     return {
         "tickets_total": len(tickets),
         "lead_time": {
@@ -3930,6 +4848,7 @@ def compute_metrics(board: dict[str, Any]) -> dict[str, Any]:
         ),
         "wip_by_status": wip_by_status,
         "wip_total": sum(wip_by_status.values()),
+        "context_budget": context_budget,
         "skipped": {"lead_time": lead_skipped, "stage_dwell": dwell_skipped},
     }
 
@@ -3967,6 +4886,17 @@ def cmd_metrics(args: argparse.Namespace, root: Path) -> None:
         print("Mean stage dwell: " + ", ".join(parts))
     if m["wip_by_status"]:
         print("WIP by status: " + ", ".join(f"{k}={v}" for k, v in m["wip_by_status"].items()))
+    cb = m["context_budget"]
+    if cb["samples"]:
+        print(f"Context budget (samples={cb['samples']}): avg {cb['avg_bytes']}B, max {cb['max_bytes']}B")
+        if cb["by_role"]:
+            parts = [f"{r}=avg {v['avg_bytes']}B/max {v['max_bytes']}B (n={v['count']})" for r, v in cb["by_role"].items()]
+            print("  By role: " + ", ".join(parts))
+        if cb["by_cycle"]:
+            parts = [f"{c}=avg {v['avg_bytes']}B/max {v['max_bytes']}B (n={v['count']})" for c, v in cb["by_cycle"].items()]
+            print("  By cycle: " + ", ".join(parts))
+    else:
+        print("Context budget: n/a (0 samples)")
     skipped = m["skipped"]["lead_time"] + m["skipped"]["stage_dwell"]
     if skipped:
         print(f"Skipped (missing history/timestamps): {', '.join(sorted(set(skipped)))}")
@@ -3975,6 +4905,28 @@ def cmd_metrics(args: argparse.Namespace, root: Path) -> None:
 # ---------------------------------------------------------------------------
 # Argument Parser
 # ---------------------------------------------------------------------------
+
+def _add_payload_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--payload-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Optional handoff payload byte size (>= 0) recorded on ticket history for context-budget metrics.",
+    )
+    p.add_argument(
+        "--payload-kind",
+        choices=CONTEXT_PAYLOAD_KINDS,
+        default=None,
+        help="Optional handoff payload kind (requires --payload-bytes; default: handoff).",
+    )
+    p.add_argument(
+        "--payload-role",
+        choices=ROLES,
+        default=None,
+        help="Optional role attributed to the payload (requires --payload-bytes; defaults to actor or recipient).",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -4022,6 +4974,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--actor", choices=ROLES, help="Required with --set (coordinator or user).")
     p_route.add_argument("--json", action="store_true")
 
+    # config (ADR-007 / TKT-017)
+    p_cfg = sub.add_parser("config", help="Inspect effective workflow config or safely update board.json config.")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show effective config and per-key sources (read-only).")
+    p_cfg_show.add_argument("--json", action="store_true")
+
+    p_cfg_set = cfg_sub.add_parser("set", help="Set a board.json config key safely under lock (coordinator/user only).")
+    p_cfg_set.add_argument("key", help="Dotted key (max_cycles, stale_days, context_budget_bytes, routing, routing.<role>, approval_gates, approval_gates.pause, approval_gates.auto).")
+    p_cfg_set.add_argument("value", help="JSON-encoded value (use null to clear optional board overrides).")
+    p_cfg_set.add_argument("--actor", required=True, choices=ROLES, help="Allowed: coordinator or user.")
+    p_cfg_set.add_argument("--json", action="store_true")
+
     # brief
     p_brief = sub.add_parser("brief", help="Emit a compact, read-only handoff capsule for a ticket.")
     p_brief.add_argument("ticket_id")
@@ -4029,8 +4994,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument(
         "--max-bytes",
         type=int,
-        default=BRIEF_DEFAULT_MAX_BYTES,
-        help=f"Maximum UTF-8 byte length for Markdown output (default: {BRIEF_DEFAULT_MAX_BYTES}, min: {BRIEF_MIN_MAX_BYTES}).",
+        default=None,
+        help=f"Maximum UTF-8 byte length for Markdown output (default: effective context_budget_bytes / {BRIEF_DEFAULT_MAX_BYTES}, min: {BRIEF_MIN_MAX_BYTES}).",
     )
 
     # checkpoint (TKT-015)
@@ -4115,6 +5080,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tu.add_argument("--add-gate", action="append", metavar="NAME", help="Tag an approval gate (pause|auto policy names).")
     p_tu.add_argument("--approve-gate", action="append", metavar="NAME", help="Approve a tagged pause gate (actor user only).")
     p_tu.add_argument("--remove-gate", action="append", metavar="NAME", help="Remove a tagged gate (actor user only).")
+    _add_payload_args(p_tu)
     p_tu.add_argument("--json", action="store_true")
 
     p_tt = tkt_sub.add_parser("transition", help="Move a ticket through the enforced state machine.")
@@ -4124,6 +5090,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--note", default="")
     p_tt.add_argument("--force", action="store_true", help="Coordinator-only override (requires --reason).")
     p_tt.add_argument("--reason", default="", help="Reason for --force override.")
+    _add_payload_args(p_tt)
     p_tt.add_argument("--json", action="store_true")
 
     p_tn = tkt_sub.add_parser("next", help="Show next actionable unblocked tickets for a role.")
@@ -4209,6 +5176,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Ratchet review: git range '<ref>..<ref>' covering only the incremental diff reviewed.",
     )
+    _add_payload_args(p_rs)
     p_rs.add_argument("--json", action="store_true")
 
     p_rlist = rev_sub.add_parser("list", help="List recorded Code Review verdicts (read-only).")
@@ -4228,6 +5196,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_qs.add_argument("--check", action="append", help="STATUS|CRITERION|EVIDENCE (repeatable).")
     p_qs.add_argument("--command", dest="qa_commands", action="append", help="Verification command run (repeatable).")
     p_qs.add_argument("--auto-file-bug", action="store_true", help="Automatically file a bug request in PM inbox on fail.")
+    _add_payload_args(p_qs)
     p_qs.add_argument("--json", action="store_true")
 
     # message
@@ -4241,6 +5210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mlog.add_argument("--summary", required=True)
     p_mlog.add_argument("--ticket")
     p_mlog.add_argument("--ref")
+    _add_payload_args(p_mlog)
     p_mlog.add_argument("--json", action="store_true")
 
     p_mlist = msg_sub.add_parser("list", help="List routed handoff messages.")
@@ -4273,6 +5243,11 @@ def main(argv: list[str] | None = None) -> int:
             cmd_next_step(args, root)
         elif cmd == "route":
             cmd_route(args, root)
+        elif cmd == "config":
+            {
+                "show": cmd_config_show,
+                "set": cmd_config_set,
+            }[args.config_cmd](args, root)
         elif cmd == "brief":
             cmd_brief(args, root)
         elif cmd == "checkpoint":
