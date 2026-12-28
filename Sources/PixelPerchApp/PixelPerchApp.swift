@@ -813,6 +813,7 @@ final class ShelfViewModel: ObservableObject {
     private static let notificationsDefaultsKey = "PixelPerch.notifyOnEscalations"
     private static let hideInFullScreenDefaultsKey = "PixelPerch.hideInFullScreen"
     private static let firstRunWelcomeDefaultsKey = "PixelPerch.hasShownFirstRunWelcome"
+    private static let autoSettleDefaultsKey = "PixelPerch.autoSettleAfterSeconds"
 
     @Published var snapshot: ShelfSnapshot = ShelfSnapshot(
         generatedAt: Date(),
@@ -882,8 +883,11 @@ final class ShelfViewModel: ObservableObject {
     @Published var agentTeamBadges: [AgentTeamBadge] = []
     /// Distinct board roots beyond the notch cap, shown as `+N`.
     @Published var agentTeamDroppedRootCount: Int = 0
+    @Published var showCollapsedSessions: Bool = false
+    @Published var quickJumpQuery: String = ""
+    @Published private(set) var slotIndex = StableSlotIndex()
 
-    private let store = SessionStore()
+    private let store: SessionStore
     private let discovery = SessionDiscovery()
     private let journal = LocalEventJournal()
     private let configManager = HookConfigManager()
@@ -930,6 +934,23 @@ final class ShelfViewModel: ObservableObject {
     }
 
     init() {
+        let env = ProcessInfo.processInfo.environment
+        let configuredAutoSettle: TimeInterval
+        if let raw = env["PIXEL_PERCH_AUTO_SETTLE_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = Double(raw),
+           parsed.isFinite,
+           parsed >= 0 {
+            configuredAutoSettle = parsed
+        } else if let saved = UserDefaults.standard.object(forKey: Self.autoSettleDefaultsKey) as? Double,
+                  saved.isFinite,
+                  saved >= 0 {
+            configuredAutoSettle = saved
+        } else {
+            configuredAutoSettle = SessionLifecycleState.defaultAutoSettleAfterSeconds
+        }
+        self.store = SessionStore(autoSettleAfterSeconds: configuredAutoSettle)
+
         let initialMetrics = NotchPerchController.currentDisplayMetrics()
         self.notchMetrics = initialMetrics
 
@@ -1074,12 +1095,13 @@ final class ShelfViewModel: ObservableObject {
             notchController.setHideInFullScreen(hideInFullScreen)
             let state = computeNotchVisualState()
             notchVisualState = state
+            let activeCount = nonCollapsedSessionCount(in: activeSnap)
             notchController.setVisible(
                 true,
                 model: self,
                 visualState: state,
-                sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4,
+                sessionCount: activeCount,
+                hasOverflow: activeCount > 4,
                 hasAgentTeamRow: showsAgentTeamRow
             )
         case .cornerIsland:
@@ -1128,13 +1150,18 @@ final class ShelfViewModel: ObservableObject {
             notchVisualState = nextState
         }
         if displayMode == .notch {
+            let activeCount = nonCollapsedSessionCount(in: activeSnap)
             notchController.updateLayout(
                 visualState: nextState,
-                sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4,
+                sessionCount: activeCount,
+                hasOverflow: activeCount > 4,
                 hasAgentTeamRow: showsAgentTeamRow
             )
         }
+    }
+
+    private func nonCollapsedSessionCount(in snap: ShelfSnapshot) -> Int {
+        snap.sessions.filter { !$0.isCollapsed }.count
     }
 
     private func computeNotchVisualState() -> NotchVisualState {
@@ -1277,6 +1304,127 @@ final class ShelfViewModel: ObservableObject {
         }
     }
 
+    func togglePin(for session: SessionSnapshot) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = session.lifecycle.pinned ? "Demo preview: unpinned \(session.projectName)." : "Demo preview: pinned \(session.projectName)."
+            return
+        }
+        var next = session.lifecycle
+        if next.pinned {
+            next.pinned = false
+        } else {
+            next.pinned = true
+            next.snoozedUntil = nil
+            next.settledAt = nil
+        }
+        next.updatedAt = Date()
+        persistLifecycle(
+            next,
+            for: session,
+            message: next.pinned ? "Pinned \(session.projectName)." : "Unpinned \(session.projectName)."
+        )
+    }
+
+    func snooze(session: SessionSnapshot, seconds: TimeInterval, label: String) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = "Demo preview: snoozed \(session.projectName) for \(label)."
+            return
+        }
+        let now = Date()
+        var next = session.lifecycle
+        next.pinned = false
+        next.settledAt = nil
+        next.snoozedUntil = now.addingTimeInterval(max(60, seconds))
+        next.updatedAt = now
+        persistLifecycle(next, for: session, message: "Snoozed \(session.projectName) for \(label).")
+    }
+
+    func toggleSettle(for session: SessionSnapshot) {
+        let shouldWake = session.isCollapsed || session.lifecycle.isSettled
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = shouldWake ? "Demo preview: woke \(session.projectName)." : "Demo preview: settled \(session.projectName)."
+            return
+        }
+        let now = Date()
+        var next = session.lifecycle
+        if shouldWake {
+            next.settledAt = nil
+            next.snoozedUntil = nil
+        } else {
+            next.pinned = false
+            next.snoozedUntil = nil
+            next.settledAt = now
+        }
+        next.updatedAt = now
+        let message: String
+        if shouldWake {
+            message = "Resurfaced \(session.projectName)."
+        } else if session.needsAttention {
+            message = "Settled \(session.projectName) (stays visible until alerts clear)."
+        } else {
+            message = "Settled \(session.projectName)."
+        }
+        persistLifecycle(next, for: session, message: message)
+    }
+
+    func toggleAutoSettleExempt(for session: SessionSnapshot) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = "Demo preview: toggled auto-settle exemption for \(session.projectName)."
+            return
+        }
+        var next = session.lifecycle
+        next.autoSettleExempt.toggle()
+        next.updatedAt = Date()
+        let message = next.autoSettleExempt
+            ? "\(session.projectName) is exempt from auto-settle."
+            : "\(session.projectName) can auto-settle when idle."
+        persistLifecycle(next, for: session, message: message)
+    }
+
+    private func persistLifecycle(_ next: SessionLifecycleState, for session: SessionSnapshot, message: String) {
+        journal.recordSessionLifecycle(sessionId: session.id, state: next)
+        lastStatusBanner = message
+        Task {
+            await store.setLifecycle(sessionId: session.id, state: next)
+            await refreshNow()
+        }
+    }
+
+    func beginQuickJumpHold() {
+        let order = displayedSnapshot.listOrder
+            .filter { !$0.isCollapsed }
+            .map(\.id)
+        slotIndex.beginHold(order: order)
+    }
+
+    func endQuickJumpHold() {
+        slotIndex.endHold(refreshWith: nil)
+        quickJumpQuery = ""
+    }
+
+    func filteredSessions(from snap: ShelfSnapshot) -> [SessionSnapshot] {
+        let activeRows = snap.listOrder.filter { !$0.isCollapsed }
+        let ticketMap = SessionQuickJumpFilter.ticketIdsBySessionId(
+            sessions: activeRows,
+            badges: agentTeamBadges
+        )
+        return SessionQuickJumpFilter.filter(
+            activeRows,
+            query: quickJumpQuery,
+            ticketIdsBySessionId: ticketMap
+        )
+    }
+
+    @discardableResult
+    func jumpToSlot(_ slot: Int, onConfirmedFocus: (@MainActor () -> Void)? = nil) -> Bool {
+        guard let sessionId = slotIndex.sessionId(forSlot: slot),
+              let session = displayedSnapshot.listOrder.first(where: { $0.id == sessionId })
+        else { return false }
+        selectedSessionId = session.id
+        focus(session: session, onConfirmedFocus: onConfirmedFocus)
+        return true
+    }
+
     func changedFilesPreview(for session: SessionSnapshot) -> String? {
         if previewDemoCrew && session.id.hasPrefix("demo-") {
             switch session.id {
@@ -1311,19 +1459,36 @@ final class ShelfViewModel: ObservableObject {
         for (sessionId, label) in journal.loadSessionLabels() {
             await store.setCustomLabel(sessionId: sessionId, label: label)
         }
+        let diskLifecycles = journal.loadSessionLifecycles()
+        for (sessionId, state) in diskLifecycles {
+            await store.setLifecycle(sessionId: sessionId, state: state)
+        }
         let next = await store.snapshot()
+        // Persist woke-up lifecycle transitions idempotently (never writes auto-settle).
+        for session in next.sessions {
+            if let diskState = diskLifecycles[session.id], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.id, state: session.lifecycle)
+            } else if let diskState = diskLifecycles[session.launchId], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.launchId, state: session.lifecycle)
+            }
+        }
         if !next.sessions.isEmpty && previewDemoCrew {
             previewDemoCrew = false
         }
         if !next.sessions.isEmpty && !hasShownFirstRunWelcome {
             hasShownFirstRunWelcome = true
         }
-        let activeOrder = (previewDemoCrew ? Self.makeDemoSnapshot() : next).listOrder
+        let activeSnap = previewDemoCrew ? Self.makeDemoSnapshot() : next
+        let activeOrder = activeSnap.listOrder
+        let visibleOrder = activeOrder.filter { !$0.isCollapsed }
+        if slotIndex.isFrozen {
+            slotIndex.sync(order: activeSnap.sessions.map(\.id))
+        }
         // Keep the user's currently selected row stable across live event bursts!
         if let current = selectedSessionId, !activeOrder.contains(where: { $0.id == current }) {
-            selectedSessionId = activeOrder.first?.id
+            selectedSessionId = visibleOrder.first?.id ?? activeOrder.first?.id
         } else if selectedSessionId == nil {
-            selectedSessionId = activeOrder.first?.id
+            selectedSessionId = visibleOrder.first?.id ?? activeOrder.first?.id
         }
         snapshot = next
         jumpBackTarget = jumpBackTracker.peek()
@@ -1356,11 +1521,9 @@ final class ShelfViewModel: ObservableObject {
         let dirs = sessions.compactMap { $0.gitCheckoutRoot ?? $0.workingDirectory }.filter { !$0.isEmpty }
         boardRefreshInFlight = true
         let aggregator = boardAggregator
-        Task.detached(priority: .utility) { [aggregator] in
+        Task.detached(priority: .utility) { [weak self, aggregator] in
             let result = await aggregator.refresh(directories: dirs)
-            await MainActor.run { [weak self] in
-                self?.applyAgentTeam(result)
-            }
+            await self?.applyAgentTeam(result)
         }
     }
 
@@ -1478,8 +1641,8 @@ final class ShelfViewModel: ObservableObject {
         }
     }
 
-    func moveSelection(delta: Int) {
-        let rows = displayedSnapshot.listOrder
+    func moveSelection(delta: Int, in suppliedRows: [SessionSnapshot]? = nil) {
+        let rows = suppliedRows ?? displayedSnapshot.listOrder.filter { !$0.isCollapsed }
         guard !rows.isEmpty else { return }
         guard let currentId = selectedSessionId,
               let idx = rows.firstIndex(where: { $0.id == currentId })
@@ -1491,16 +1654,25 @@ final class ShelfViewModel: ObservableObject {
         selectedSessionId = rows[nextIdx].id
     }
 
-    func focusSelected() {
-        guard let id = selectedSessionId,
-              let session = displayedSnapshot.listOrder.first(where: { $0.id == id })
-        else { return }
-        focus(session: session)
+    @discardableResult
+    func focusSelected(in suppliedRows: [SessionSnapshot]? = nil, onConfirmedFocus: (@MainActor () -> Void)? = nil) -> Bool {
+        let rows = suppliedRows ?? displayedSnapshot.listOrder.filter { !$0.isCollapsed }
+        guard !rows.isEmpty else { return false }
+        let target: SessionSnapshot
+        if let id = selectedSessionId,
+           let match = rows.first(where: { $0.id == id }) {
+            target = match
+        } else {
+            target = rows[0]
+            selectedSessionId = target.id
+        }
+        focus(session: target, onConfirmedFocus: onConfirmedFocus)
+        return true
     }
 
     func focusNextAttention() {
         let candidates = displayedSnapshot.listOrder.filter {
-            $0.needsAttention || ($0.state == .readyForReview && $0.hasUnreadUpdates)
+            !$0.isCollapsed && ($0.needsAttention || ($0.state == .readyForReview && $0.hasUnreadUpdates))
         }
         guard !candidates.isEmpty else {
             lastStatusBanner = "All sessions are quiet and healthy."
@@ -1521,7 +1693,7 @@ final class ShelfViewModel: ObservableObject {
         focus(session: next)
     }
 
-    func focus(session: SessionSnapshot) {
+    func focus(session: SessionSnapshot, onConfirmedFocus: (@MainActor () -> Void)? = nil) {
         if previewDemoCrew && session.id.hasPrefix("demo-") {
             lastStatusBanner = "Demo preview: start Claude Code, Codex CLI, or Antigravity to focus live windows."
             return
@@ -1619,6 +1791,7 @@ final class ShelfViewModel: ObservableObject {
                 }
 
                 self.lastStatusBanner = "Focused \(destination)"
+                onConfirmedFocus?()
                 self.journal.recordFocusCursor(sessionId: session.id, revision: displayedRevision)
                 await self.store.markFocused(sessionId: session.id, displayedRevision: displayedRevision)
                 await self.refreshNow()
@@ -2776,6 +2949,7 @@ private struct AgentTeamBadgeLabel: View {
             Image(systemName: "person.3.sequence")
                 .font(.system(size: compact ? 8.5 : 10))
                 .foregroundStyle(compact ? Color.white.opacity(0.7) : Color.secondary)
+                .fixedSize()
             Text(badge.project)
                 .font(.system(size: compact ? 10 : 11, weight: .semibold))
                 .foregroundStyle(compact ? Color.white : Color.primary)
@@ -2796,6 +2970,7 @@ private struct AgentTeamBadgeLabel: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 6, height: 6)
+                    .fixedSize()
             }
         }
         .accessibilityElement(children: .ignore)
@@ -2821,10 +2996,14 @@ struct SessionPopoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var activeTab: PopoverTab = .sessions
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         let activeSnap = model.displayedSnapshot
+        let visibleRows = model.filteredSessions(from: activeSnap)
+        let collapsedRows = activeSnap.listOrder.filter(\.isCollapsed)
         let attentionCount = activeSnap.sessions.filter(\.needsAttention).count
+        let nonCollapsedCount = activeSnap.sessions.filter { !$0.isCollapsed }.count
         let now = Date()
 
         VStack(alignment: .leading, spacing: 10) {
@@ -2865,7 +3044,7 @@ struct SessionPopoverView: View {
                         .foregroundStyle(Color.red)
                         .clipShape(Capsule())
                 } else {
-                    Text("\(activeSnap.sessions.count) session\(activeSnap.sessions.count == 1 ? "" : "s")")
+                    Text("\(nonCollapsedCount) session\(nonCollapsedCount == 1 ? "" : "s")")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -2884,10 +3063,52 @@ struct SessionPopoverView: View {
             } else if activeSnap.listOrder.isEmpty {
                 emptySessionsContent
             } else {
+                TextField("Jump (1–9, project, branch, TKT-…)", text: $model.quickJumpQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .focused($isSearchFocused)
+                    .onSubmit {
+                        model.focusSelected(in: visibleRows) { dismiss() }
+                    }
+
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(activeSnap.listOrder, id: \.id) { session in
-                            sessionRow(session, now: now)
+                        if visibleRows.isEmpty {
+                            Text(model.quickJumpQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                 ? "All active sessions are collapsed."
+                                 : "No matching sessions.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 4)
+                        } else {
+                            ForEach(visibleRows, id: \.id) { session in
+                                sessionRow(session, now: now)
+                            }
+                        }
+
+                        if !collapsedRows.isEmpty {
+                            Button {
+                                model.showCollapsedSessions.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: model.showCollapsedSessions ? "chevron.down" : "chevron.right")
+                                        .font(.caption2)
+                                    Text("\(activeSnap.collapsedCount) collapsed (\(activeSnap.settledCount) settled, \(activeSnap.snoozedCount) snoozed)")
+                                        .font(.caption2.weight(.semibold))
+                                    Spacer()
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            if model.showCollapsedSessions {
+                                ForEach(collapsedRows, id: \.id) { session in
+                                    collapsedSessionRow(session, now: now)
+                                }
+                            }
                         }
                     }
                 }
@@ -2947,19 +3168,25 @@ struct SessionPopoverView: View {
         .padding(12)
         .frame(width: 400)
         .focusable()
+        .onAppear {
+            model.beginQuickJumpHold()
+        }
+        .onDisappear {
+            model.endQuickJumpHold()
+        }
         .onKeyPress(.upArrow) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.moveSelection(delta: -1)
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.moveSelection(delta: -1, in: visibleRows)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.moveSelection(delta: 1)
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.moveSelection(delta: 1, in: visibleRows)
             return .handled
         }
         .onKeyPress(.return) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.focusSelected()
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.focusSelected(in: visibleRows) { dismiss() }
             return .handled
         }
         .onKeyPress(.escape) {
@@ -2967,7 +3194,26 @@ struct SessionPopoverView: View {
                 model.editingLabelSessionId = nil
                 return .handled
             }
+            if !model.quickJumpQuery.isEmpty {
+                model.quickJumpQuery = ""
+                return .handled
+            }
             dismiss()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "123456789"), phases: .down) { press in
+            guard activeTab == .sessions,
+                  model.editingLabelSessionId == nil,
+                  let digit = Int(press.characters),
+                  (1...9).contains(digit) else {
+                return .ignored
+            }
+            if isSearchFocused {
+                guard press.modifiers.contains(.command) else { return .ignored }
+            } else {
+                guard press.modifiers.isEmpty else { return .ignored }
+            }
+            model.jumpToSlot(digit) { dismiss() }
             return .handled
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: activeSnap.sessions.count)
@@ -3016,6 +3262,22 @@ struct SessionPopoverView: View {
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
+                            if let slot = model.slotIndex.slot(forSessionId: session.id) {
+                                Text("\(slot)")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.16))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .fixedSize()
+                            }
+                            if session.lifecycle.pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Color.accentColor)
+                                    .fixedSize()
+                            }
                             Text(session.projectName)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
@@ -3094,7 +3356,7 @@ struct SessionPopoverView: View {
                 }
                 .padding(.horizontal, 10)
             } else {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         model.copyHandoff(for: session)
                     } label: {
@@ -3114,6 +3376,55 @@ struct SessionPopoverView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .help("Pin a short local task note on this session")
+
+                    Button {
+                        model.togglePin(for: session)
+                    } label: {
+                        Image(systemName: session.lifecycle.pinned ? "pin.slash" : "pin")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help(session.lifecycle.pinned ? "Unpin session" : "Pin session above normal active work")
+
+                    Menu {
+                        Button("30m") { model.snooze(session: session, seconds: 1800, label: "30m") }
+                        Button("1h") { model.snooze(session: session, seconds: 3600, label: "1h") }
+                        Button("4h") { model.snooze(session: session, seconds: 14_400, label: "4h") }
+                        Button("1d") { model.snooze(session: session, seconds: 86_400, label: "1d") }
+                    } label: {
+                        Image(systemName: "moon.zzz")
+                            .font(.caption2)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help("Snooze session")
+
+                    Button {
+                        model.toggleSettle(for: session)
+                    } label: {
+                        Image(systemName: session.lifecycle.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help(session.lifecycle.isSettled ? "Unsettle session" : "Settle finished session (collapses without closing)")
+
+                    Menu {
+                        Button(session.lifecycle.autoSettleExempt ? "Allow auto-settle" : "Exempt from auto-settle") {
+                            model.toggleAutoSettleExempt(for: session)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.caption2)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help("More lifecycle options")
 
                     Spacer()
                 }
@@ -3141,6 +3452,44 @@ struct SessionPopoverView: View {
                 .padding(.bottom, 4)
             }
         }
+    }
+
+    @ViewBuilder
+    private func collapsedSessionRow(_ session: SessionSnapshot, now: Date) -> some View {
+        HStack(spacing: 8) {
+            Text(session.lifecycleBucket == .snoozed ? "SNOOZED" : "SETTLED")
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.14))
+                .clipShape(Capsule())
+                .fixedSize()
+            Text(session.projectName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let branch = session.gitBranch {
+                Text("@\(branch)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Text(session.elapsedDurationString(at: now))
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            Button(session.lifecycleBucket == .snoozed ? "Wake" : "Unsettle") {
+                model.toggleSettle(for: session)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder

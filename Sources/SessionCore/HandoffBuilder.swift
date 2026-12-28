@@ -208,7 +208,7 @@ public struct HandoffBuilder: Sendable {
             availableAgents: availableAgents
         )
         let gitContext = GitContext.resolve(workingDirectory: session.workingDirectory)
-        let branch = session.gitBranch ?? gitContext?.branch
+        let rawBranch = session.gitBranch ?? gitContext?.branch
         let isWorktree = gitContext?.isWorktree ?? false
 
         let gitLines: (statusShort: [String], diffStat: [String])
@@ -218,30 +218,78 @@ public struct HandoffBuilder: Sendable {
             gitLines = ([], [])
         }
 
-        let charName = Self.displayCharacterName(session.characterId)
-        let milestones = session.milestones.suffix(6).map(\.summary)
+        let sourceSessionId = SecretScrubber.scrub(session.id, preserveNewlinesAndTabs: false)
+        let charName = SecretScrubber.scrub(Self.displayCharacterName(session.characterId), preserveNewlinesAndTabs: false)
+        let projectName = SecretScrubber.scrub(session.projectName, preserveNewlinesAndTabs: false)
+        let customLabel = session.customLabel.map { SecretScrubber.scrub($0, preserveNewlinesAndTabs: false) }
+        let workingDirectory = session.workingDirectory.map {
+            SecretScrubber.scrub($0, preserveNewlinesAndTabs: false, collapseSpaces: false)
+        }
+        let branch = rawBranch.map { SecretScrubber.scrub($0, preserveNewlinesAndTabs: false) }
+        let digestSummary = SecretScrubber.scrub(session.digestSummary, preserveNewlinesAndTabs: false)
+        let milestones = session.milestones.suffix(6).map {
+            SecretScrubber.scrub($0.summary, preserveNewlinesAndTabs: false)
+        }
+        let statusShort = gitLines.statusShort.map {
+            SecretScrubber.scrub($0, preserveNewlinesAndTabs: true).replacingOccurrences(of: "\n", with: " ")
+        }
+        let diffStat = gitLines.diffStat.map {
+            SecretScrubber.scrub($0, preserveNewlinesAndTabs: true).replacingOccurrences(of: "\n", with: " ")
+        }
+        let collisionWarning = session.collisionWarning.map { warning in
+            CollisionWarning(
+                conflictingSessionIds: warning.conflictingSessionIds.map {
+                    SecretScrubber.scrub($0, preserveNewlinesAndTabs: false)
+                },
+                conflictingCharacters: warning.conflictingCharacters.map {
+                    SecretScrubber.scrub($0, preserveNewlinesAndTabs: false)
+                },
+                checkoutRoot: SecretScrubber.scrub(
+                    warning.checkoutRoot,
+                    preserveNewlinesAndTabs: false,
+                    collapseSpaces: false
+                ),
+                branch: warning.branch.map {
+                    SecretScrubber.scrub($0, preserveNewlinesAndTabs: false)
+                },
+                recommendation: SecretScrubber.scrub(
+                    warning.recommendation,
+                    preserveNewlinesAndTabs: false,
+                    collapseSpaces: false
+                )
+            )
+        }
 
-        let launchCommand: String
-        let cwdDisplay = session.workingDirectory ?? "."
+        let rawLaunchCommand: String
+        let cwdDisplay = workingDirectory ?? "."
         let quotedCwd = Self.posixShellQuote(cwdDisplay)
         let cdPrefix = cwdDisplay.hasPrefix("-") ? "cd -- \(quotedCwd)" : "cd \(quotedCwd)"
         switch target {
         case .claudeCode:
-            launchCommand = "\(cdPrefix) && claude"
+            rawLaunchCommand = "\(cdPrefix) && claude"
         case .codex:
-            launchCommand = "\(cdPrefix) && codex"
+            rawLaunchCommand = "\(cdPrefix) && codex"
         case .antigravity:
-            launchCommand = "\(cdPrefix) && agy"
+            rawLaunchCommand = "\(cdPrefix) && agy"
         }
+        let launchCommand = SecretScrubber.scrub(
+            rawLaunchCommand,
+            preserveNewlinesAndTabs: false,
+            collapseSpaces: false
+        )
 
         let worktreeCmd: String?
-        if let collision = session.collisionWarning {
+        if let collision = collisionWarning {
             worktreeCmd = collision.recommendation
         } else if gitContext != nil {
-            worktreeCmd = Self.worktreeCommand(
-                projectName: session.projectName,
-                branch: branch ?? "handoff",
-                suffix: "review"
+            worktreeCmd = SecretScrubber.scrub(
+                Self.worktreeCommand(
+                    projectName: projectName,
+                    branch: branch ?? "handoff",
+                    suffix: "review"
+                ),
+                preserveNewlinesAndTabs: false,
+                collapseSpaces: false
             )
         } else {
             worktreeCmd = nil
@@ -249,22 +297,22 @@ public struct HandoffBuilder: Sendable {
 
         var md: [String] = []
         let branchSuffix = branch.map { " (@\($0)\(isWorktree ? ", worktree" : ""))" } ?? ""
-        md.append("## Handoff: \(session.projectName)\(branchSuffix)")
+        md.append("## Handoff: \(projectName)\(branchSuffix)")
         md.append("- **From:** \(session.provider.displayName) (\(charName)) -> **To:** \(target.displayName)")
-        if let label = session.customLabel, !label.isEmpty {
+        if let label = customLabel, !label.isEmpty {
             md.append("- **Task:** \(label)")
         }
-        if let cwd = session.workingDirectory {
+        if let cwd = workingDirectory {
             md.append("- **Directory:** `\(cwd)`")
         }
-        md.append("- **Current Status:** \(session.digestSummary)")
+        md.append("- **Current Status:** \(digestSummary)")
         if session.hasUnverifiedEdits {
             md.append("- **Verification:** Unverified edits exist since the last passing test/build check — run verification first.")
         }
         if let loop = session.loopAlert {
             md.append("- **Warning:** Agent hit \(loop.summary). Inspect failing assertion before retrying blindly.")
         }
-        if let collision = session.collisionWarning {
+        if let collision = collisionWarning {
             md.append("- **Collision Guard:** Shares checkout with \(collision.conflictingCharacters.joined(separator: ", ")). Isolate in a worktree: `\(collision.recommendation)`")
         }
         if !milestones.isEmpty {
@@ -273,41 +321,46 @@ public struct HandoffBuilder: Sendable {
                 md.append("  - \(m)")
             }
         }
-        if !gitLines.statusShort.isEmpty {
+        if !statusShort.isEmpty {
             md.append("- **Working Tree (`git status --short`):**")
             md.append("```text")
-            md.append(contentsOf: gitLines.statusShort)
+            md.append(contentsOf: statusShort)
             md.append("```")
         }
-        if !gitLines.diffStat.isEmpty {
+        if !diffStat.isEmpty {
             md.append("- **Diff Summary (`git diff --stat`):**")
             md.append("```text")
-            md.append(contentsOf: gitLines.diffStat)
+            md.append(contentsOf: diffStat)
             md.append("```")
         }
         md.append("- **Launch Command:** `\(launchCommand)`")
 
+        let markdownBrief = SecretScrubber.scrub(
+            md.joined(separator: "\n") + "\n",
+            preserveNewlinesAndTabs: true
+        )
+
         return SessionHandoffBrief(
-            sourceSessionId: session.id,
+            sourceSessionId: sourceSessionId,
             sourceCharacter: charName,
             sourceProvider: session.provider,
             targetProvider: target,
-            projectName: session.projectName,
-            customLabel: session.customLabel,
-            workingDirectory: session.workingDirectory,
+            projectName: projectName,
+            customLabel: customLabel,
+            workingDirectory: workingDirectory,
             gitBranch: branch,
             isGitWorktree: isWorktree,
             state: session.state,
-            digestSummary: session.digestSummary,
+            digestSummary: digestSummary,
             hasUnverifiedEdits: session.hasUnverifiedEdits,
             loopAlert: session.loopAlert,
-            collisionWarning: session.collisionWarning,
+            collisionWarning: collisionWarning,
             recentMilestones: milestones,
-            gitStatusShort: gitLines.statusShort,
-            gitDiffStat: gitLines.diffStat,
+            gitStatusShort: statusShort,
+            gitDiffStat: diffStat,
             suggestedLaunchCommand: launchCommand,
             worktreeIsolationCommand: worktreeCmd,
-            markdownBrief: md.joined(separator: "\n") + "\n"
+            markdownBrief: markdownBrief
         )
     }
 

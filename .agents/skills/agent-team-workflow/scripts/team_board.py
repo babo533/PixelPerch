@@ -123,6 +123,33 @@ GIT_TIMEOUT_SECONDS = 2.0
 BASE_COMMIT_RE = re.compile(r"^[0-9A-Za-z._/@^~-]{1,100}$", re.ASCII)
 TERMINAL_STATUSES = {"done", "wont_fix"}
 
+# ADR-005 (TKT-015): hidden git checkpoints
+CHECKPOINT_REF_RE = re.compile(r"^refs/agent-team/[A-Z0-9]+-[0-9]+/r(0|[1-9][0-9]*)$", re.ASCII)
+REVISION_KEY_RE = re.compile(r"^(0|[1-9][0-9]*)$", re.ASCII)
+REVISION_LABEL_RE = re.compile(r"^r?(0|[1-9][0-9]*)$", re.ASCII)
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$", re.ASCII)
+CHECKPOINT_GIT_TIMEOUT_SECONDS = 5.0
+CHECKPOINT_ACTORS = {"developer", "coordinator"}
+DIFF_DEFAULT_MAX_BYTES = 65536
+DIFF_MIN_MAX_BYTES = 256
+
+# ADR-005 (TKT-016): ANSI & control characters
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+MULTILINE_DISALLOWED_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]")
+SINGLELINE_DISALLOWED_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u2028\u2029]")
+
+# ADR-005 §2.7: ASCII, case-sensitive, linear-time secret rules (anthropic before openai).
+_PEM_HEADER_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----", re.ASCII)
+_PEM_FOOTER_RE = re.compile(r"-----END (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----", re.ASCII)
+_PEM_CONT_LINE_RE = re.compile(r"^(?:[A-Za-z0-9+/=]{16,}[ \t]*|(?:Proc-Type|DEK-Info):.*)$", re.ASCII)
+_SECRET_TOKEN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic_api_key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])", re.ASCII)),
+    ("openai_api_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|(?!ant-)[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])", re.ASCII)),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])", re.ASCII)),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])", re.ASCII)),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])", re.ASCII)),
+)
+
 # Allowed state transitions: current_status -> set of next_statuses
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "intake": {"backlog", "arch_review", "ready", "blocked", "wont_fix"},
@@ -534,19 +561,136 @@ def would_create_dependency_cycle(board: dict[str, Any], ticket_id: str, new_blo
 # ADR-003 pure helpers (text truncation, routing, approval gates, next-step)
 # ---------------------------------------------------------------------------
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u2028\u2029]")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 
 
-def normalize_single_line(text: str) -> str:
-    """Replace \\r, \\n, \\t and other C0 controls / DEL with space; collapse runs of spaces; strip.
+def _find_pem_spans(text: str) -> list[tuple[int, int]]:
+    """Linear-time scanner for PEM private key blocks (complete or truncated)."""
+    headers = list(_PEM_HEADER_RE.finditer(text))
+    if not headers:
+        return []
+    footers = list(_PEM_FOOTER_RE.finditer(text))
+    spans: list[tuple[int, int]] = []
+    fi = 0
+    num_headers = len(headers)
+    num_footers = len(footers)
+    for hi, hdr in enumerate(headers):
+        while fi < num_footers and footers[fi].start() < hdr.end():
+            fi += 1
+        next_hdr_start = headers[hi + 1].start() if hi + 1 < num_headers else len(text)
+        if fi < num_footers and footers[fi].start() < next_hdr_start:
+            spans.append((hdr.start(), footers[fi].end()))
+            fi += 1
+            continue
+        nl = text.find("\n", hdr.end(), next_hdr_start)
+        if nl == -1:
+            spans.append((hdr.start(), next_hdr_start))
+            continue
+        end_pos = nl
+        cursor = nl + 1
+        while cursor < next_hdr_start:
+            line_nl = text.find("\n", cursor, next_hdr_start)
+            line_end = line_nl if line_nl != -1 else next_hdr_start
+            line = text[cursor:line_end].rstrip("\r")
+            if not line or _PEM_CONT_LINE_RE.fullmatch(line) is None:
+                break
+            end_pos = line_end
+            if line_nl == -1:
+                break
+            cursor = line_nl + 1
+        spans.append((hdr.start(), end_pos))
+    return spans
 
-    C1 controls and U+2028/U+2029 are also replaced so board text cannot inject terminal
-    escapes or line breaks.
-    """
+
+def _prepare_for_secret_scan(text: str) -> str:
     if not isinstance(text, str):
         text = "" if text is None else str(text)
-    return _MULTI_SPACE_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", text)).strip()
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    return MULTILINE_DISALLOWED_CTRL_RE.sub("", cleaned)
+
+
+def _redact_pem_private_keys(text: str) -> tuple[str, bool]:
+    spans = _find_pem_spans(text)
+    if not spans:
+        return text, False
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts.append(text[cursor:start])
+        parts.append("[REDACTED:pem_private_key]")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), True
+
+
+def detect_secrets(text: str) -> list[str]:
+    """Strip ANSI CSI/OSC sequences and drop non-whitespace controls (MULTILINE_DISALLOWED_CTRL_RE)
+    before scanning so colored or NUL-split tokens cannot bypass detection in single-line or multiline
+    mode. Return deduplicated rule labels in canonical order. Never returns secret text."""
+    prepared = _prepare_for_secret_scan(text)
+    found: list[str] = []
+    working, has_pem = _redact_pem_private_keys(prepared)
+    if has_pem:
+        found.append("pem_private_key")
+    for rule, pattern in _SECRET_TOKEN_RULES:
+        if pattern.search(working):
+            found.append(rule)
+    return found
+
+
+def redact_secrets(text: str) -> str:
+    """Strip ANSI CSI/OSC sequences and drop non-whitespace controls before matching, then replace
+    every secret match with '[REDACTED:<rule>]' (idempotent, linear time)."""
+    prepared = _prepare_for_secret_scan(text)
+    redacted, _ = _redact_pem_private_keys(prepared)
+    for rule, pattern in _SECRET_TOKEN_RULES:
+        redacted = pattern.sub(f"[REDACTED:{rule}]", redacted)
+    return redacted
+
+
+def normalize_single_line(text: str) -> str:
+    """Strip ANSI CSI/OSC sequences first, then replace CR/LF/TAB, C0/DEL/C1 controls, and
+    U+2028/U+2029 with space; collapse runs of spaces; strip."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    return _MULTI_SPACE_RE.sub(" ", SINGLELINE_DISALLOWED_CTRL_RE.sub(" ", cleaned)).strip()
+
+
+def strip_control_chars(text: str, *, multiline: bool = False) -> str:
+    """Strip ANSI CSI/OSC sequences first.
+    If multiline=True: normalize CRLF/CR -> LF, strip MULTILINE_DISALLOWED_CTRL_RE (keep LF/TAB).
+    If multiline=False: delegate to normalize_single_line()."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    if not multiline:
+        return normalize_single_line(text)
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    return MULTILINE_DISALLOWED_CTRL_RE.sub("", cleaned)
+
+
+def scrub_write_text(
+    text: str,
+    field_name: str,
+    *,
+    multiline: bool = False,
+    reject_controls: bool = False,
+) -> str:
+    """Write-path guard (ADR-005 §2.8): reject controls when strict, strip ANSI/controls,
+    and reject any detected secret without echoing its value."""
+    if reject_controls and (ANSI_ESCAPE_RE.search(text) or SINGLELINE_DISALLOWED_CTRL_RE.search(text)):
+        raise BoardError(f"Invalid {field_name}: must not contain control or ANSI escape characters.")
+    # Check secrets on raw text before single-line control->space conversion so NUL-split tokens fuse.
+    matches = detect_secrets(text)
+    if matches:
+        raise BoardError(
+            f"Rejected {field_name}: detected potential secret matching rule(s) "
+            f"{', '.join(matches)} (value not logged). Remove or redact it before retrying."
+        )
+    cleaned = strip_control_chars(text, multiline=multiline)
+    return cleaned
 
 
 def truncate_text(text: str, limit: int) -> str:
@@ -1112,17 +1256,20 @@ def create_ticket_record(
 
 def cmd_ticket_create(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"pm", "coordinator"}, "create tickets (other roles should use `request create`)")
+    clean_title = scrub_write_text(args.title, "title", multiline=False)
+    clean_desc = scrub_write_text(args.desc or "", "desc", multiline=True)
+    clean_acs = [scrub_write_text(c, "ac", multiline=True) for c in (args.ac or [])]
     with locked_board(root) as (board, dirty):
         requires_code = args.requires_code if args.requires_code is not None else (args.type != "architecture")
         arch_required = args.arch_required if args.arch_required is not None else (args.type in ("feature", "architecture"))
         ticket = create_ticket_record(
             board,
             actor=args.actor,
-            title=args.title,
+            title=clean_title,
             ticket_type=args.type,
             priority=args.priority,
-            description=args.desc or "",
-            acceptance_criteria=args.ac or [],
+            description=clean_desc,
+            acceptance_criteria=clean_acs,
             arch_required=arch_required,
             requires_code=requires_code,
             blocked_by=args.blocked_by or [],
@@ -1243,6 +1390,31 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
         raise BoardError(
             f"user may only approve or remove gates via ticket update (got {', '.join(_user_flag_violations(args))})."
         )
+    # ADR-005 §2.9: validate & scrub before acquiring the board lock so rejections never touch disk.
+    clean_title = scrub_write_text(args.title, "title", multiline=False) if args.title is not None else None
+    clean_desc = scrub_write_text(args.desc, "desc", multiline=True) if args.desc is not None else None
+    clean_owner = scrub_write_text(args.owner, "owner", multiline=False) if args.owner is not None else None
+    raw_branch = getattr(args, "branch", None)
+    clean_branch = scrub_write_text(raw_branch, "branch", multiline=False) if raw_branch is not None else None
+    raw_base_commit = getattr(args, "base_commit", None)
+    clean_base_commit = (
+        scrub_write_text(raw_base_commit, "base_commit", multiline=False, reject_controls=True)
+        if raw_base_commit is not None
+        else None
+    )
+    raw_wt = getattr(args, "worktree_path", None)
+    clean_wt = (
+        scrub_write_text(raw_wt, "worktree_path", multiline=False, reject_controls=True)
+        if raw_wt is not None
+        else None
+    )
+    clean_add_ac = [scrub_write_text(ac, "add_ac", multiline=True) for ac in (args.add_ac or [])]
+    raw_attempts = getattr(args, "add_failed_attempt", None) or []
+    clean_attempts: list[str] = []
+    if raw_attempts:
+        validate_actor(args.actor, FAILED_ATTEMPT_ACTORS, "record failed attempts")
+        clean_attempts = [scrub_write_text(a, "add_failed_attempt", multiline=False) for a in raw_attempts]
+
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         changes: list[str] = []
@@ -1250,26 +1422,26 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
         if args.title or args.priority or args.desc or args.add_ac or args.add_blocker or args.remove_blocker:
             validate_actor(args.actor, {"pm", "coordinator", "architect"}, "modify ticket scope/priority/dependencies")
 
-        if args.title:
-            ticket["title"] = args.title.strip()
+        if clean_title:
+            ticket["title"] = clean_title.strip()
             changes.append("title")
         if args.priority:
             ticket["priority"] = args.priority
             changes.append(f"priority={args.priority}")
-        if args.desc is not None:
-            ticket["description"] = args.desc.strip()
+        if clean_desc is not None:
+            ticket["description"] = clean_desc.strip()
             changes.append("description")
-        if args.owner is not None:
-            ticket["owner"] = args.owner or None
+        if clean_owner is not None:
+            ticket["owner"] = clean_owner or None
             changes.append(f"owner={ticket['owner']}")
-        if getattr(args, "branch", None) is not None:
-            ticket["branch"] = args.branch.strip() or None
+        if clean_branch is not None:
+            ticket["branch"] = clean_branch.strip() or None
             changes.append(f"branch={ticket['branch']}")
-        if getattr(args, "base_commit", None) is not None:
-            ticket["base_commit"] = args.base_commit.strip() or None
+        if clean_base_commit is not None:
+            ticket["base_commit"] = clean_base_commit.strip() or None
             changes.append(f"base_commit={ticket['base_commit']}")
-        if getattr(args, "worktree_path", None) is not None:
-            new_wt = str(Path(args.worktree_path).expanduser().resolve()) if args.worktree_path.strip() else None
+        if clean_wt is not None:
+            new_wt = str(Path(clean_wt).expanduser().resolve()) if clean_wt.strip() else None
             if new_wt and ticket.get("status") == "in_progress":
                 for other in board["tickets"]:
                     if other["id"] != ticket["id"] and other.get("status") == "in_progress" and other.get("worktree_path") == new_wt:
@@ -1286,7 +1458,7 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
             validate_actor(args.actor, {"pm", "coordinator"}, "toggle requires_code")
             ticket["requires_code"] = args.requires_code
             changes.append(f"requires_code={args.requires_code}")
-        for ac in args.add_ac or []:
+        for ac in clean_add_ac:
             if ac.strip():
                 ticket["acceptance_criteria"].append({"text": ac.strip(), "verified": False})
                 changes.append("added_ac")
@@ -1324,9 +1496,7 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
 
         # ADR-003 §2.5 (processing order: add-failed-attempt -> add-gate -> approve-gate -> remove-gate, after existing flags)
         stamp = utc_now()
-        for raw_attempt in getattr(args, "add_failed_attempt", None) or []:
-            validate_actor(args.actor, FAILED_ATTEMPT_ACTORS, "record failed attempts")
-            summary = normalize_single_line(raw_attempt)
+        for summary in clean_attempts:
             if not summary:
                 raise BoardError("Failed attempt summary must not be empty.")
             if len(summary) > FAILED_ATTEMPT_MAX_CHARS:
@@ -1403,7 +1573,13 @@ def cmd_ticket_update(args: argparse.Namespace, root: Path) -> None:
 def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
     target = args.to
     validate_actor(args.actor, TRANSITION_ROLES[target], f"transition a ticket to '{target}'")
+    clean_note = scrub_write_text(args.note or "", "note", multiline=True)
+    clean_reason = scrub_write_text(args.reason or "", "reason", multiline=True)
 
+    # Phase 1: commit transition under brief LOCK_EX; capture snapshot target and release lock before git.
+    tid = ""
+    new_rev = 0
+    wt_path: str | None = None
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         current = ticket["status"]
@@ -1412,7 +1588,7 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
             raise BoardError(f"Ticket {ticket['id']} is already in status '{target}'.")
 
         if target not in ALLOWED_TRANSITIONS.get(current, set()):
-            if not (args.force and args.actor == "coordinator" and args.reason):
+            if not (args.force and args.actor == "coordinator" and clean_reason):
                 raise BoardError(
                     f"Illegal state transition for {ticket['id']}: '{current}' -> '{target}'. "
                     f"Allowed from '{current}': {sorted(ALLOWED_TRANSITIONS.get(current, set()))}."
@@ -1441,7 +1617,7 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
         # Gate 2: Moving arch_review -> ready requires architect or coordinator+force
         if current == "arch_review" and target == "ready":
             validate_actor(args.actor, {"architect", "coordinator"}, "approve architecture review to 'ready'")
-            if not ticket["adr_ids"] and not args.note:
+            if not ticket["adr_ids"] and not clean_note:
                 raise BoardError(
                     f"Moving {ticket['id']} from 'arch_review' to 'ready' requires a linked ADR or explicit design --note."
                 )
@@ -1489,7 +1665,7 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
                 if not lq or lq["verdict"] != "pass":
                     missing.append(f"QA PASS on r{rev}")
                 if missing:
-                    if not (args.force and args.actor == "coordinator" and args.reason):
+                    if not (args.force and args.actor == "coordinator" and clean_reason):
                         raise BoardError(
                             f"Cannot close {ticket['id']} as 'done': missing {'; '.join(missing)}. "
                             f"Only Coordinator may override with `--force --reason` after user approval."
@@ -1503,9 +1679,9 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
         now = utc_now()
         ticket["status"] = target
         ticket["updated_at"] = now
-        note = args.note or ""
-        if args.force and args.reason:
-            note = f"[FORCED: {args.reason}] {note}".strip()
+        note = clean_note
+        if args.force and clean_reason:
+            note = f"[FORCED: {clean_reason}] {note}".strip()
         ticket["history"].append({
             "timestamp": now,
             "actor": args.actor,
@@ -1515,7 +1691,53 @@ def cmd_ticket_transition(args: argparse.Namespace, root: Path) -> None:
             "code_revision": ticket["code_revision"],
             "note": note,
         })
+        tid = ticket["id"]
+        new_rev = int(ticket["code_revision"])
+        wt_path = ticket.get("worktree_path")
         dirty[0] = True
+
+    # Phase 2 (no lock held): create hidden git checkpoint on transition into in_review (fail-open).
+    if target == "in_review":
+        cwd = Path(wt_path) if isinstance(wt_path, str) and wt_path.strip() and Path(wt_path).is_dir() else root
+        record, err_code, detail, _head_sha = _create_git_checkpoint(
+            cwd, tid, new_rev, f"transition {current}->in_review"
+        )
+        if record is None:
+            print(
+                f"WARNING: skipped git checkpoint for {tid} r{new_rev}: {detail or err_code}",
+                file=sys.stderr,
+            )
+        else:
+            # Phase 3 (brief LOCK_EX): record revision_refs[str(new_rev)] only if still absent.
+            with locked_board(root) as (board, dirty):
+                refreshed = next((cand for cand in board["tickets"] if cand.get("id") == tid), None)
+                if refreshed is not None:
+                    raw_refs = refreshed.get("revision_refs")
+                    if raw_refs is None:
+                        refreshed["revision_refs"] = {}
+                        raw_refs = refreshed["revision_refs"]
+                    if not isinstance(raw_refs, dict):
+                        print(
+                            f"WARNING: skipped saving git checkpoint for {tid} r{new_rev}: "
+                            f"malformed revision_refs ({_describe_actual_type(raw_refs)})",
+                            file=sys.stderr,
+                        )
+                    elif str(new_rev) not in raw_refs:
+                        raw_refs[str(new_rev)] = record
+                        refreshed["history"].append({
+                            "timestamp": record["at"],
+                            "actor": args.actor,
+                            "event": "checkpoint",
+                            "code_revision": new_rev,
+                            "ref": record["ref"],
+                            "commit": record["commit"],
+                            "note": f"checkpoint r{new_rev} -> {record['ref']} ({record['commit'][:12]})",
+                        })
+                        refreshed["updated_at"] = record["at"]
+                        dirty[0] = True
+                        ticket = refreshed
+                    else:
+                        ticket = refreshed
 
     if args.json:
         emit(ticket, True)
@@ -1864,14 +2086,19 @@ def build_brief(
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < BRIEF_MIN_MAX_BYTES:
         raise BoardError(f"Invalid --max-bytes {max_bytes}: must be an integer >= {BRIEF_MIN_MAX_BYTES}.")
 
-    tid = ticket["id"]
-    status = ticket["status"]
-    priority = ticket["priority"]
-    t_type = ticket["type"]
+    def scrub_str(val: Any) -> str:
+        # ADR-005 §2.9: redact_secrets drops ANSI/non-ws controls BEFORE matching and BEFORE
+        # normalize_single_line / Stage 1-2-3 truncation so secrets cannot leak across boundaries.
+        return normalize_single_line(redact_secrets("" if val is None else str(val)))
+
+    tid = scrub_str(ticket["id"])
+    status = scrub_str(ticket["status"])
+    priority = scrub_str(ticket["priority"])
+    t_type = scrub_str(ticket["type"])
     code_revision = ticket.get("code_revision", 0)
-    board_updated_at = str(board.get("updated_at", ""))
-    title_raw = str(ticket.get("title", ""))
-    objective_raw = str(ticket.get("description", ""))
+    board_updated_at = scrub_str(board.get("updated_at", ""))
+    title_raw = scrub_str(ticket.get("title", ""))
+    objective_raw = scrub_str(ticket.get("description", ""))
 
     wt = ticket.get("worktree_path")
     cwd = Path(wt) if isinstance(wt, str) and wt.strip() and Path(wt).is_dir() else repo_root
@@ -1881,18 +2108,19 @@ def build_brief(
         git_base: str | None = None
     elif isinstance(raw_base, str):
         stripped = raw_base.strip()
-        base_commit = stripped or None
-        git_base = base_commit
+        base_commit = scrub_str(stripped) if stripped else None
+        git_base = stripped or None
     else:
-        base_commit = normalize_single_line(raw_base) or None
+        base_commit = scrub_str(raw_base) or None
         git_base = str(raw_base)
 
     git_state = _git_repo_state(cwd, git_base)
-    head_sha = git_state["head_sha"]
+    head_sha = scrub_str(git_state["head_sha"]) if git_state["head_sha"] is not None else None
     raw_branch = ticket.get("branch")
-    ticket_branch = normalize_single_line(raw_branch) if isinstance(raw_branch, str) else ""
-    branch = ticket_branch or git_state["git_branch"] or None
-    all_changed_files = git_state["changed_files"]
+    ticket_branch = scrub_str(raw_branch) if isinstance(raw_branch, str) else ""
+    git_branch_clean = scrub_str(git_state["git_branch"]) if isinstance(git_state["git_branch"], str) else ""
+    branch = ticket_branch or git_branch_clean or None
+    all_changed_files = [scrub_str(p) for p in git_state["changed_files"]]
 
     step = compute_next_step(board, ticket)
 
@@ -1900,7 +2128,7 @@ def build_brief(
 
     def cap_text(val: Any, limit: int) -> str:
         nonlocal truncated
-        raw = normalize_single_line(val)
+        raw = scrub_str(val)
         out = truncate_text(raw, limit)
         if out != raw:
             truncated = True
@@ -1908,7 +2136,7 @@ def build_brief(
 
     def cap_path(val: Any, limit: int) -> str:
         nonlocal truncated
-        raw = normalize_single_line(val)
+        raw = scrub_str(val)
         out = truncate_path(raw, limit)
         if out != raw:
             truncated = True
@@ -1922,15 +2150,15 @@ def build_brief(
     if isinstance(raw_acs, list):
         for idx, ac in enumerate(raw_acs, 1):
             if isinstance(ac, dict) and not ac.get("verified"):
-                unchecked_all.append((idx, str(ac.get("text", ""))))
+                unchecked_all.append((idx, scrub_str(ac.get("text", ""))))
     unchecked_listed = unchecked_all[:5]
     if len(unchecked_all) > 5:
         truncated = True
     json_acs = [{"index": idx, "text": cap_text(text, 100)} for idx, text in unchecked_listed]
 
     raw_adrs = ticket.get("adr_ids")
-    adr_ids = [a for a in raw_adrs if isinstance(a, str)] if isinstance(raw_adrs, list) else []
-    pending_gates = list(step["pending_gates"])
+    adr_ids = [scrub_str(a) for a in raw_adrs if isinstance(a, str)] if isinstance(raw_adrs, list) else []
+    pending_gates = [scrub_str(g) for g in step["pending_gates"]]
 
     if len(all_changed_files) > 50:
         truncated = True
@@ -1941,20 +2169,29 @@ def build_brief(
     failed_total = len(attempts)
     if failed_total > 3:
         truncated = True
-    recent_attempts = attempts[-3:]
+    recent_attempts = [
+        {
+            "at": scrub_str(a.get("at")) if a.get("at") is not None else None,
+            "actor": scrub_str(a.get("actor")) if a.get("actor") is not None else None,
+            "revision": a.get("revision"),
+            "summary": scrub_str(a.get("summary", "")),
+        }
+        for a in attempts[-3:]
+    ]
     json_attempts = [
         {
-            "at": a.get("at"),
-            "actor": a.get("actor"),
-            "revision": a.get("revision"),
-            "summary": cap_text(a.get("summary", ""), 120),
+            "at": a["at"],
+            "actor": a["actor"],
+            "revision": a["revision"],
+            "summary": cap_text(a["summary"], 120),
         }
         for a in recent_attempts
     ]
 
+    raw_tid = ticket["id"]
     latest_rev: dict[str, Any] | None = None
     for rv in reversed(board.get("reviews", [])):
-        if isinstance(rv, dict) and rv.get("ticket_id") == tid:
+        if isinstance(rv, dict) and rv.get("ticket_id") == raw_tid:
             latest_rev = rv
             break
 
@@ -1964,29 +2201,36 @@ def build_brief(
         raw_findings = latest_rev.get("findings")
         if isinstance(raw_findings, list):
             bm_findings = [
-                f for f in raw_findings
+                {
+                    "severity": scrub_str(f.get("severity", "")).upper(),
+                    "location": scrub_str(f.get("location", "")),
+                    "message": scrub_str(f.get("message", "")),
+                }
+                for f in raw_findings
                 if isinstance(f, dict) and str(f.get("severity", "")).upper() in ("BLOCKER", "MAJOR")
             ]
         if len(bm_findings) > 5:
             truncated = True
+        raw_diff_range = latest_rev.get("diff_range")
         open_findings = {
-            "review_id": latest_rev.get("id"),
+            "review_id": scrub_str(latest_rev.get("id")) if latest_rev.get("id") is not None else None,
             "code_revision": latest_rev.get("code_revision"),
-            "verdict": latest_rev.get("verdict"),
+            "verdict": scrub_str(latest_rev.get("verdict")) if latest_rev.get("verdict") is not None else None,
             "base_revision": latest_rev.get("base_revision"),
-            "diff_range": latest_rev.get("diff_range"),
+            "diff_range": scrub_str(raw_diff_range) if raw_diff_range is not None else None,
             "items": [
                 {
-                    "severity": str(f.get("severity", "")).upper(),
-                    "location": cap_text(f.get("location", ""), 40),
-                    "message": cap_text(f.get("message", ""), 120),
+                    "severity": f["severity"],
+                    "location": cap_text(f["location"], 40),
+                    "message": cap_text(f["message"], 120),
                 }
                 for f in bm_findings[:5]
             ],
         }
 
     raw_cmd = step["suggested_command"]
-    cmd_s1 = cap_text(raw_cmd, 160) if raw_cmd is not None else None
+    cmd_clean = scrub_str(raw_cmd) if raw_cmd is not None else None
+    cmd_s1 = cap_text(cmd_clean, 160) if cmd_clean is not None else None
 
     json_payload: dict[str, Any] = {
         "brief_version": 1,
@@ -2020,8 +2264,8 @@ def build_brief(
         "failed_attempts_total": failed_total,
         "open_findings": open_findings,
         "next_action": {
-            "next_role": step["next_role"],
-            "action": step["action"],
+            "next_role": scrub_str(step["next_role"]),
+            "action": scrub_str(step["action"]),
             "model_tier": step["model_tier"],
             "human_approval_required": step["human_approval_required"],
             "suggested_command": cmd_s1,
@@ -2060,12 +2304,16 @@ def build_brief(
         "git_error": git_state["git_error"],
         "recent_attempts": recent_attempts,
         "failed_total": failed_total,
-        "latest_rev": latest_rev,
+        "latest_rev": (
+            {"id": open_findings["review_id"], "code_revision": open_findings["code_revision"]}
+            if open_findings is not None
+            else None
+        ),
         "bm_findings": bm_findings,
-        "next_role": step["next_role"],
-        "next_action": step["action"],
+        "next_role": scrub_str(step["next_role"]),
+        "next_action": scrub_str(step["action"]),
         "model_tier": step["model_tier"],
-        "suggested_command": raw_cmd,
+        "suggested_command": cmd_clean,
     }
 
     md = _render_brief_markdown(**render_kwargs, **caps)
@@ -2108,7 +2356,497 @@ def cmd_brief(args: argparse.Namespace, root: Path) -> None:
         sys.stdout.write(brief["markdown"])
 
 
+# ---------------------------------------------------------------------------
+# ADR-005 (TKT-015): hidden git checkpoints, diff, rewind --dry-run
+# ---------------------------------------------------------------------------
+
+def _git_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    }
+
+
+def _resolve_ticket_cwd(ticket: dict[str, Any], workspace_root: Path) -> Path:
+    wt = ticket.get("worktree_path")
+    if isinstance(wt, str) and wt.strip() and Path(wt).is_dir():
+        return Path(wt)
+    return workspace_root
+
+
+def _sanitize_git_detail(raw: str | bytes) -> str:
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    return redact_secrets(strip_control_chars(text, multiline=False))
+
+
+def _run_checkpoint_git(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    env: dict[str, str],
+    binary: bool = False,
+) -> tuple[subprocess.CompletedProcess[Any] | None, str | None, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=not binary,
+            errors="replace" if not binary else None,
+            timeout=CHECKPOINT_GIT_TIMEOUT_SECONDS,
+            check=False,
+            shell=False,
+            env=env,
+        )
+        return res, None, ""
+    except FileNotFoundError:
+        return None, "git_not_found", "git executable not found"
+    except subprocess.TimeoutExpired:
+        return None, "timeout", f"git timed out after {CHECKPOINT_GIT_TIMEOUT_SECONDS}s"
+    except OSError as exc:
+        return None, "not_a_repo", _sanitize_git_detail(str(exc))
+
+
+def _create_git_checkpoint(
+    cwd: Path,
+    ticket_id: str,
+    rev: int,
+    reason: str,
+) -> tuple[dict[str, str] | None, str | None, str, str | None]:
+    """Snapshot working tree (excluding .agent-team/) into refs/agent-team/<TKT-ID>/r<N>
+    using an ephemeral GIT_INDEX_FILE so the real index, HEAD, branches, and tree stay untouched."""
+    tid = ticket_id.upper()
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+        return None, "invalid_ref", f"Invalid checkpoint revision {rev!r}", None
+    ref_name = f"refs/agent-team/{tid}/r{rev}"
+    if CHECKPOINT_REF_RE.fullmatch(ref_name) is None:
+        return None, "invalid_ref", f"Invalid checkpoint ref '{ref_name}'", None
+
+    env = _git_env()
+    res, err_code, detail = _run_checkpoint_git(["git", "rev-parse", "--is-bare-repository"], cwd, env=env)
+    if res is None:
+        return None, err_code, detail, None
+    if res.returncode != 0:
+        return None, "not_a_repo", _sanitize_git_detail(res.stderr) or "not a git repository", None
+    if res.stdout.strip().lower() == "true":
+        return None, "bare_repo", "cannot checkpoint a bare repository", None
+
+    res, err_code, detail = _run_checkpoint_git(["git", "rev-parse", "--show-toplevel"], cwd, env=env)
+    if res is None:
+        return None, err_code, detail, None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None, "not_a_repo", _sanitize_git_detail(res.stderr) or "unable to determine git worktree root", None
+    worktree_root = Path(res.stdout.strip()).resolve()
+
+    res, err_code, detail = _run_checkpoint_git(["git", "rev-parse", "--verify", "-q", "HEAD"], worktree_root, env=env)
+    if res is None:
+        return None, err_code, detail, None
+    head_candidate = res.stdout.strip()
+    head_sha = head_candidate if res.returncode == 0 and HEX_SHA_RE.fullmatch(head_candidate) else None
+
+    with tempfile.TemporaryDirectory(prefix="agent-team-idx-") as tmpdir:
+        temp_index = Path(tmpdir) / "index"
+        idx_env = {**env, "GIT_INDEX_FILE": str(temp_index)}
+        if head_sha is not None:
+            res, err_code, detail = _run_checkpoint_git(["git", "read-tree", head_sha], worktree_root, env=idx_env)
+            if res is None:
+                return None, err_code, detail, head_sha
+            if res.returncode != 0:
+                return None, "git_error", _sanitize_git_detail(res.stderr) or "git read-tree failed", head_sha
+
+        # Git exits 1 if a pathspec (even ':!.agent-team') names a path ignored in .gitignore.
+        # --no-index ensures check-ignore still returns 0 when .agent-team/ is also tracked in HEAD.
+        ign_res, err_code, detail = _run_checkpoint_git(
+            ["git", "check-ignore", "-q", "--no-index", ".agent-team"], worktree_root, env=env
+        )
+        if ign_res is None:
+            return None, err_code, detail, head_sha
+        add_cmd = ["git", "add", "-A", "--", "."] if ign_res.returncode == 0 else ["git", "add", "-A", "--", ".", ":!.agent-team"]
+        res, err_code, detail = _run_checkpoint_git(add_cmd, worktree_root, env=idx_env)
+        if res is None:
+            return None, err_code, detail, head_sha
+        if res.returncode != 0:
+            return None, "git_error", _sanitize_git_detail(res.stderr) or "git add failed", head_sha
+        rm_res, err_code, detail = _run_checkpoint_git(
+            ["git", "rm", "-r", "--cached", "--ignore-unmatch", "-q", "--", ".agent-team"],
+            worktree_root,
+            env=idx_env,
+        )
+        if rm_res is None:
+            return None, err_code, detail, head_sha
+        if rm_res.returncode != 0:
+            return None, "git_error", _sanitize_git_detail(rm_res.stderr) or "git rm --cached failed", head_sha
+
+        res, err_code, detail = _run_checkpoint_git(["git", "write-tree"], worktree_root, env=idx_env)
+        if res is None:
+            return None, err_code, detail, head_sha
+        tree_sha = res.stdout.strip()
+        if res.returncode != 0 or HEX_SHA_RE.fullmatch(tree_sha) is None:
+            return None, "git_error", _sanitize_git_detail(res.stderr) or "git write-tree failed", head_sha
+
+    at = utc_now()
+    clean_reason = redact_secrets(strip_control_chars(reason, multiline=False))
+    commit_env = {
+        **env,
+        "GIT_AUTHOR_NAME": "agent-team",
+        "GIT_AUTHOR_EMAIL": "agent-team@local",
+        "GIT_COMMITTER_NAME": "agent-team",
+        "GIT_COMMITTER_EMAIL": "agent-team@local",
+        "GIT_AUTHOR_DATE": at,
+        "GIT_COMMITTER_DATE": at,
+    }
+    commit_cmd = ["git", "commit-tree", tree_sha]
+    if head_sha is not None:
+        commit_cmd.extend(["-p", head_sha])
+    commit_cmd.extend(["-m", f"agent-team checkpoint {tid} r{rev}: {clean_reason}"])
+    res, err_code, detail = _run_checkpoint_git(commit_cmd, worktree_root, env=commit_env)
+    if res is None:
+        return None, err_code, detail, head_sha
+    commit_sha = res.stdout.strip()
+    if res.returncode != 0 or HEX_SHA_RE.fullmatch(commit_sha) is None or len(commit_sha) != len(tree_sha):
+        return None, "git_error", _sanitize_git_detail(res.stderr) or "git commit-tree failed", head_sha
+
+    res, err_code, detail = _run_checkpoint_git(
+        ["git", "update-ref", "-m", f"agent-team checkpoint {tid} r{rev}", "--no-deref", ref_name, commit_sha],
+        worktree_root,
+        env=env,
+    )
+    if res is None:
+        return None, err_code, detail, head_sha
+    if res.returncode != 0:
+        return None, "git_error", _sanitize_git_detail(res.stderr) or "git update-ref failed", head_sha
+
+    record = {
+        "ref": ref_name,
+        "commit": commit_sha,
+        "tree": tree_sha,
+        "at": at,
+        "worktree": str(worktree_root),
+    }
+    return record, None, "", head_sha
+
+
+def _parse_revision_arg(value: str, flag_name: str) -> int:
+    if not isinstance(value, str) or value.startswith("-") or REVISION_LABEL_RE.fullmatch(value) is None:
+        raise BoardError(
+            f"Invalid {flag_name} value {value!r}: expected revision label like 'r1' or '1'."
+        )
+    return int(value[1:] if value.startswith("r") else value)
+
+
+def _validated_revision_refs(ticket: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    tid = ticket["id"]
+    raw_refs = ticket.get("revision_refs")
+    if raw_refs is None:
+        return {}
+    if not isinstance(raw_refs, dict):
+        raise BoardError(f"{tid}.revision_refs is malformed ({_describe_actual_type(raw_refs)}); run `audit`.")
+    parsed: dict[int, dict[str, Any]] = {}
+    for k, entry in raw_refs.items():
+        if not isinstance(k, str) or REVISION_KEY_RE.fullmatch(k) is None or not isinstance(entry, dict):
+            raise BoardError(f"{tid}.revision_refs[{k!r}] is malformed; run `audit`.")
+        parsed[int(k)] = entry
+    return parsed
+
+
+def _validated_checkpoint_commit(tid: str, rev: int, entry: dict[str, Any]) -> str:
+    commit = entry.get("commit")
+    if not isinstance(commit, str) or commit.startswith("-") or HEX_SHA_RE.fullmatch(commit) is None:
+        raise BoardError(f"{tid}.revision_refs[{rev}].commit is invalid; run `audit`.")
+    return commit
+
+
+def _truncate_utf8_with_suffix(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    total = len(encoded)
+    if total <= max_bytes:
+        return text
+    # Iteratively fit prefix + byte-count suffix inside max_bytes on a valid UTF-8 boundary.
+    budget = max(max_bytes - len(f"\n... [truncated: showing {total} of {total} bytes]\n".encode("utf-8")), 0)
+    prefix = encoded[:budget].decode("utf-8", "ignore")
+    shown = len(prefix.encode("utf-8"))
+    suffix = f"\n... [truncated: showing {shown} of {total} bytes]\n"
+    while shown > 0 and shown + len(suffix.encode("utf-8")) > max_bytes:
+        prefix = prefix[:-1]
+        shown = len(prefix.encode("utf-8"))
+        suffix = f"\n... [truncated: showing {shown} of {total} bytes]\n"
+    return prefix + suffix
+
+
+def cmd_checkpoint(args: argparse.Namespace, root: Path) -> None:
+    """Create/update hidden git ref refs/agent-team/<TKT-ID>/r<N> outside all board locks."""
+    validate_actor(args.actor, CHECKPOINT_ACTORS, "create git checkpoints")
+    board = load_board_readonly(root)
+    ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
+    tid = ticket["id"]
+    rev = ticket.get("code_revision", 0)
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+        raise BoardError(f"{tid}.code_revision is malformed ({rev!r}); repair board.json (see `audit`).")
+    cwd = _resolve_ticket_cwd(ticket, root)
+
+    record, err_code, detail, head_sha = _create_git_checkpoint(
+        cwd, tid, rev, f"manual checkpoint by {args.actor}"
+    )
+    if record is None:
+        raise BoardError(f"Failed to create checkpoint for {tid} r{rev} ({err_code}): {detail or err_code}")
+
+    overwrote_existing = False
+    with locked_board(root) as (w_board, dirty):
+        w_ticket = find_by_id(w_board["tickets"], tid, "Ticket")
+        existing = w_ticket.get("revision_refs")
+        if existing is None:
+            w_ticket["revision_refs"] = {}
+            existing = w_ticket["revision_refs"]
+        elif not isinstance(existing, dict):
+            raise BoardError(
+                f"{tid}.revision_refs is malformed ({_describe_actual_type(existing)}); repair board.json (see `audit`)."
+            )
+        overwrote_existing = str(rev) in existing
+        existing[str(rev)] = record
+        w_ticket["history"].append({
+            "timestamp": record["at"],
+            "actor": args.actor,
+            "event": "checkpoint",
+            "code_revision": rev,
+            "ref": record["ref"],
+            "commit": record["commit"],
+            "note": f"checkpoint r{rev} -> {record['ref']} ({record['commit'][:12]})",
+        })
+        w_ticket["updated_at"] = record["at"]
+        dirty[0] = True
+
+    payload = {
+        "ticket_id": tid,
+        "code_revision": rev,
+        "revision_label": f"r{rev}",
+        "ref": record["ref"],
+        "commit": record["commit"],
+        "tree": record["tree"],
+        "at": record["at"],
+        "worktree": record["worktree"],
+        "head_sha": head_sha,
+        "overwrote_existing": overwrote_existing,
+    }
+    if args.json:
+        emit(payload, True)
+    else:
+        print(f"Checkpointed {tid} r{rev} -> {record['ref']} ({record['commit'][:12]})")
+
+
+def cmd_diff(args: argparse.Namespace, root: Path) -> None:
+    """Emit read-only incremental diff between stored checkpoint refs (ADR-005 §2.4)."""
+    if isinstance(args.max_bytes, bool) or not isinstance(args.max_bytes, int) or args.max_bytes < DIFF_MIN_MAX_BYTES:
+        raise BoardError(f"Invalid --max-bytes {args.max_bytes}: must be an integer >= {DIFF_MIN_MAX_BYTES}.")
+    req_from = _parse_revision_arg(args.from_rev, "--from") if args.from_rev is not None else None
+    req_to = _parse_revision_arg(args.to_rev, "--to") if args.to_rev is not None else None
+
+    board = load_board_readonly(root)  # release LOCK_SH before invoking git
+    ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
+    tid = ticket["id"]
+    refs = _validated_revision_refs(ticket)
+    if not refs:
+        raise BoardError(f"No checkpoints recorded for {tid}. Run `team_board.py checkpoint {tid}` first.")
+
+    if req_to is not None:
+        if req_to not in refs:
+            raise BoardError(f"Checkpoint r{req_to} not found for {tid}. Available: {', '.join(f'r{r}' for r in sorted(refs))}.")
+        to_rev = req_to
+    else:
+        to_rev = max(refs)
+
+    if req_from is not None:
+        if req_from not in refs:
+            raise BoardError(f"Checkpoint r{req_from} not found for {tid}. Available: {', '.join(f'r{r}' for r in sorted(refs))}.")
+        from_rev: int | None = req_from
+    else:
+        earlier = [r for r in refs if r < to_rev]
+        from_rev = max(earlier) if earlier else None
+
+    if from_rev is not None and from_rev > to_rev:
+        raise BoardError(f"Invalid revision range for {tid}: --from r{from_rev} is greater than --to r{to_rev}.")
+
+    to_commit = _validated_checkpoint_commit(tid, to_rev, refs[to_rev])
+    from_commit = _validated_checkpoint_commit(tid, from_rev, refs[from_rev]) if from_rev is not None else None
+    if from_rev == to_rev:
+        return
+
+    stored_wt = refs[to_rev].get("worktree")
+    cwd = Path(stored_wt) if isinstance(stored_wt, str) and stored_wt.strip() and Path(stored_wt).is_dir() else _resolve_ticket_cwd(ticket, root)
+    env = _git_env()
+
+    if from_commit is not None:
+        cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+        if args.stat:
+            cmd.append("--stat")
+        cmd.extend([from_commit, to_commit, "--"])
+    else:
+        res, err_code, detail = _run_checkpoint_git(
+            ["git", "rev-parse", "--verify", "-q", f"{to_commit}^1"], cwd, env=env
+        )
+        if res is None:
+            raise BoardError(f"Unable to diff checkpoint for {tid} ({err_code}): {detail or err_code}")
+        parent = res.stdout.strip()
+        if res.returncode == 0 and HEX_SHA_RE.fullmatch(parent):
+            cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+            if args.stat:
+                cmd.append("--stat")
+            cmd.extend([parent, to_commit, "--"])
+        else:
+            cmd = ["git", "diff-tree", "--root", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--no-color"]
+            cmd.append("--stat" if args.stat else "-p")
+            cmd.extend([to_commit, "--"])
+
+    res, err_code, detail = _run_checkpoint_git(cmd, cwd, env=env)
+    if res is None:
+        raise BoardError(f"Unable to diff checkpoint for {tid} ({err_code}): {detail or err_code}")
+    if res.returncode != 0:
+        raise BoardError(f"git diff failed for {tid}: {_sanitize_git_detail(res.stderr) or 'unknown git error'}")
+
+    cleaned = redact_secrets(strip_control_chars(res.stdout, multiline=True))
+    sys.stdout.write(_truncate_utf8_with_suffix(cleaned, args.max_bytes))
+
+
+def _decode_z_paths(raw: bytes) -> list[str]:
+    return [chunk.decode("utf-8", "replace") for chunk in raw.split(b"\x00") if chunk]
+
+
+def _sanitize_display_path(path: str) -> str:
+    return redact_secrets(strip_control_chars(path, multiline=False))
+
+
+def cmd_rewind(args: argparse.Namespace, root: Path) -> None:
+    """Strictly read-only rewind preview (`--dry-run` required in v1; ADR-005 §2.4)."""
+    if not args.dry_run:
+        raise BoardError("Destructive rewind is disabled in v1; pass --dry-run to preview restore changes.")
+    target_rev = _parse_revision_arg(args.to_rev, "--to")
+
+    board = load_board_readonly(root)  # release LOCK_SH before invoking git
+    ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
+    tid = ticket["id"]
+    refs = _validated_revision_refs(ticket)
+    if target_rev not in refs:
+        avail = ", ".join(f"r{r}" for r in sorted(refs)) or "none"
+        raise BoardError(f"Checkpoint r{target_rev} not found for {tid}. Available: {avail}.")
+    entry = refs[target_rev]
+    target_commit = _validated_checkpoint_commit(tid, target_rev, entry)
+    expected_ref = f"refs/agent-team/{tid}/r{target_rev}"
+    raw_ref = entry.get("ref")
+    target_ref = raw_ref if isinstance(raw_ref, str) and CHECKPOINT_REF_RE.fullmatch(raw_ref) else expected_ref
+
+    cwd = _resolve_ticket_cwd(ticket, root)
+    env = _git_env()
+
+    res, err_code, detail = _run_checkpoint_git(["git", "rev-parse", "--is-bare-repository"], cwd, env=env)
+    if res is None:
+        raise BoardError(f"Unable to preview rewind for {tid} ({err_code}): {detail or err_code}")
+    if res.returncode != 0:
+        raise BoardError(f"Unable to preview rewind for {tid} (not_a_repo): {_sanitize_git_detail(res.stderr) or 'not a git repository'}")
+    if res.stdout.strip().lower() == "true":
+        raise BoardError(f"Unable to preview rewind for {tid} (bare_repo): bare repository has no working tree.")
+
+    res, err_code, detail = _run_checkpoint_git(["git", "rev-parse", "--show-toplevel"], cwd, env=env)
+    if res is None or res.returncode != 0 or not res.stdout.strip():
+        raise BoardError(f"Unable to preview rewind for {tid}: {detail or _sanitize_git_detail(res.stderr if res else '')}")
+    worktree_root = Path(res.stdout.strip()).resolve()
+
+    res, err_code, detail = _run_checkpoint_git(
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--name-status", "-z", target_commit, "--", ".", ":!.agent-team"],
+        worktree_root,
+        env=env,
+        binary=True,
+    )
+    if res is None:
+        raise BoardError(f"Unable to preview rewind for {tid} ({err_code}): {detail or err_code}")
+    if res.returncode != 0:
+        raise BoardError(f"git diff failed for rewind preview of {tid}: {_sanitize_git_detail(res.stderr) or 'unknown git error'}")
+
+    added: set[str] = set()
+    modified: set[str] = set()
+    deleted: set[str] = set()
+    tokens = res.stdout.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        st_bytes = tokens[i]
+        i += 1
+        if not st_bytes or i >= len(tokens):
+            continue
+        code = st_bytes.decode("ascii", "replace")[:1]
+        path_str = tokens[i].decode("utf-8", "replace")
+        i += 1
+        if code == "D":
+            added.add(path_str)
+        elif code in ("M", "T"):
+            modified.add(path_str)
+        elif code == "A":
+            deleted.add(path_str)
+
+    res, err_code, detail = _run_checkpoint_git(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":!.agent-team"],
+        worktree_root,
+        env=env,
+        binary=True,
+    )
+    if res is None or res.returncode != 0:
+        raise BoardError(f"git ls-files failed for rewind preview of {tid}: {detail or _sanitize_git_detail(res.stderr if res else '')}")
+    untracked = _decode_z_paths(res.stdout)
+
+    res, err_code, detail = _run_checkpoint_git(
+        ["git", "ls-tree", "-r", "--name-only", "-z", target_commit],
+        worktree_root,
+        env=env,
+        binary=True,
+    )
+    if res is None or res.returncode != 0:
+        raise BoardError(f"git ls-tree failed for rewind preview of {tid}: {detail or _sanitize_git_detail(res.stderr if res else '')}")
+    target_paths = set(_decode_z_paths(res.stdout))
+
+    untracked_preserved: set[str] = set()
+    for p in untracked:
+        if p in target_paths:
+            added.discard(p)
+            modified.add(p)
+        else:
+            untracked_preserved.add(p)
+
+    payload = {
+        "ticket_id": tid,
+        "target_revision": target_rev,
+        "target_label": f"r{target_rev}",
+        "target_ref": target_ref,
+        "target_commit": target_commit,
+        "worktree": _sanitize_display_path(str(worktree_root)),
+        "dry_run": True,
+        "mutated": False,
+        "added": [_sanitize_display_path(p) for p in sorted(added)],
+        "modified": [_sanitize_display_path(p) for p in sorted(modified)],
+        "deleted": [_sanitize_display_path(p) for p in sorted(deleted)],
+        "untracked_preserved": [_sanitize_display_path(p) for p in sorted(untracked_preserved)],
+    }
+    if args.json:
+        emit(payload, True)
+        return
+    print(f"DRY RUN (no files, index, refs, or board.json modified): rewind {tid} -> r{target_rev} ({target_commit[:12]})")
+    if not any((payload["added"], payload["modified"], payload["deleted"], payload["untracked_preserved"])):
+        print(f"Already matches checkpoint r{target_rev}.")
+        return
+    for heading, key in (
+        ("Added", "added"),
+        ("Modified", "modified"),
+        ("Deleted", "deleted"),
+        ("Untracked (preserved)", "untracked_preserved"),
+    ):
+        items = payload[key]
+        if items:
+            print(f"{heading} ({len(items)}):")
+            for item in items:
+                print(f"  - {item}")
+
+
 def cmd_request_create(args: argparse.Namespace, root: Path) -> None:
+    clean_title = scrub_write_text(args.title, "title", multiline=False)
+    clean_details = scrub_write_text(args.details or "", "details", multiline=True)
     with locked_board(root) as (board, dirty):
         if args.ticket:
             find_by_id(board["tickets"], args.ticket, "Ticket")
@@ -2119,8 +2857,8 @@ def cmd_request_create(args: argparse.Namespace, root: Path) -> None:
             "from_role": args.from_role,
             "kind": args.kind,
             "priority": args.priority,
-            "title": args.title.strip(),
-            "details": (args.details or "").strip(),
+            "title": clean_title.strip(),
+            "details": clean_details.strip(),
             "related_ticket_id": args.ticket.upper() if args.ticket else None,
             "linked_ticket_id": None,
             "status": "open",
@@ -2154,6 +2892,9 @@ def cmd_request_list(args: argparse.Namespace, root: Path) -> None:
 
 def cmd_request_triage(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"pm", "coordinator"}, "triage agent requests")
+    clean_title = scrub_write_text(args.title, "title", multiline=False) if args.title is not None else None
+    clean_acs = [scrub_write_text(c, "ac", multiline=True) for c in (args.ac or [])]
+    clean_note = scrub_write_text(args.note or "", "note", multiline=True)
     with locked_board(root) as (board, dirty):
         req = find_by_id(board["requests"], args.request_id, "Request")
         if req["status"] != "open":
@@ -2175,11 +2916,11 @@ def cmd_request_triage(args: argparse.Namespace, root: Path) -> None:
             created_ticket = create_ticket_record(
                 board,
                 actor=args.actor,
-                title=args.title or req["title"],
+                title=clean_title if clean_title else req["title"],
                 ticket_type=t_type,
                 priority=args.priority or req["priority"],
                 description=req["details"],
-                acceptance_criteria=args.ac or [],
+                acceptance_criteria=clean_acs,
                 arch_required=arch_req,
                 requires_code=requires_code,
                 blocked_by=args.blocked_by or [],
@@ -2206,11 +2947,11 @@ def cmd_request_triage(args: argparse.Namespace, root: Path) -> None:
                 "note": f"Merged {req['id']} from {req['from_role']}: {req['title']}",
             })
         elif args.decision == "decline":
-            if not args.note:
+            if not clean_note:
                 raise BoardError("`--decision decline` requires `--note` explaining the rationale.")
             req["status"] = "declined"
 
-        req["triage_note"] = args.note
+        req["triage_note"] = clean_note
         req["updated_at"] = utc_now()
         dirty[0] = True
 
@@ -2228,6 +2969,13 @@ def cmd_request_triage(args: argparse.Namespace, root: Path) -> None:
 
 def cmd_adr_create(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"architect", "coordinator"}, "author ADRs/API specs")
+    clean_title = scrub_write_text(args.title, "title", multiline=False)
+    clean_summary = scrub_write_text(args.summary or "", "summary", multiline=True)
+    clean_file = (
+        scrub_write_text(args.file, "file", multiline=False, reject_controls=True)
+        if args.file is not None
+        else None
+    )
     with locked_board(root) as (board, dirty):
         linked_tickets = []
         for tid in args.ticket or []:
@@ -2236,18 +2984,18 @@ def cmd_adr_create(args: argparse.Namespace, root: Path) -> None:
 
         now = utc_now()
         adr_id = next_id(board, "adr", "ADR")
-        rel_file = args.file
+        rel_file = clean_file
         if not rel_file:
-            rel_file = f".agent-team/specs/{adr_id}-{slugify(args.title)}.md"
+            rel_file = f".agent-team/specs/{adr_id}-{slugify(clean_title)}.md"
             abs_file = root / rel_file
             if not abs_file.exists():
                 stub = (
-                    f"# {adr_id}: {args.title.strip()}\n\n"
+                    f"# {adr_id}: {clean_title.strip()}\n\n"
                     f"- **Status:** {args.status}\n"
                     f"- **Author:** `{args.actor}`\n"
                     f"- **Created:** `{now}`\n"
                     f"- **Linked Tickets:** {', '.join(t['id'] for t in linked_tickets) or 'None'}\n\n"
-                    f"## Context & Problem\n\n{args.summary or '_Describe the problem and constraints._'}\n\n"
+                    f"## Context & Problem\n\n{clean_summary or '_Describe the problem and constraints._'}\n\n"
                     f"## Proposed API & Module Boundaries\n\n_Specify public interfaces, types, schemas, and invariants._\n\n"
                     f"## Scalability, Concurrency & Failure Modes\n\n_Analyze throughput, state isolation, backward compatibility, and edge cases._\n\n"
                     f"## Non-Goals & Trade-offs\n\n_Explicitly state what is out of scope and alternatives rejected._\n"
@@ -2256,10 +3004,10 @@ def cmd_adr_create(args: argparse.Namespace, root: Path) -> None:
 
         adr = {
             "id": adr_id,
-            "title": args.title.strip(),
+            "title": clean_title.strip(),
             "status": args.status,
             "author": args.actor,
-            "summary": (args.summary or "").strip(),
+            "summary": clean_summary.strip(),
             "file": rel_file,
             "ticket_ids": [t["id"] for t in linked_tickets],
             "created_at": now,
@@ -2287,12 +3035,13 @@ def cmd_adr_create(args: argparse.Namespace, root: Path) -> None:
 
 def cmd_adr_update(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"architect", "coordinator"}, "update ADRs")
+    clean_summary = scrub_write_text(args.summary, "summary", multiline=True) if args.summary is not None else None
     with locked_board(root) as (board, dirty):
         adr = find_by_id(board["adrs"], args.adr_id, "ADR")
         if args.status:
             adr["status"] = args.status
-        if args.summary is not None:
-            adr["summary"] = args.summary.strip()
+        if clean_summary is not None:
+            adr["summary"] = clean_summary.strip()
         for tid in args.ticket or []:
             t = find_by_id(board["tickets"], tid, "Ticket")
             if t["id"] not in adr["ticket_ids"]:
@@ -2324,6 +3073,8 @@ def validate_diff_range(value: Any) -> str | None:
     """Return an error message if value is not a '<ref>..<ref>' git range, else None."""
     if not isinstance(value, str):
         return f"diff_range must be a string '<ref>..<ref>', got {_describe_actual_type(value)}"
+    if ANSI_ESCAPE_RE.search(value) or SINGLELINE_DISALLOWED_CTRL_RE.search(value):
+        return "diff_range must not contain control or ANSI escape characters"
     if DIFF_RANGE_RE.fullmatch(value) is None:
         return (
             f"invalid diff_range {value!r}: expected '<ref>..<ref>' "
@@ -2348,6 +3099,27 @@ def parse_findings(raw_findings: list[str]) -> list[dict[str, str]]:
 
 def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"code-reviewer"}, "submit a code review verdict (Coordinator may pass --actor code-reviewer --recorded-by coordinator)")
+    # ADR-005 §2.9: scrub/validate all inputs before acquiring lock or mutating board.
+    clean_summary = scrub_write_text(args.summary, "summary", multiline=True).strip()
+    diff_range = getattr(args, "diff_range", None)
+    if diff_range is not None:
+        diff_range = scrub_write_text(diff_range, "diff_range", multiline=False, reject_controls=True)
+        err = validate_diff_range(diff_range)
+        if err:
+            raise BoardError(f"Invalid --diff-range: {err}.")
+    clean_files = [
+        scrub_write_text(f, "files_reviewed", multiline=False, reject_controls=True)
+        for f in (args.files_reviewed or [])
+    ]
+    raw_findings = parse_findings(args.finding or [])
+    findings = [
+        {
+            "severity": scrub_write_text(f["severity"], "finding.severity", multiline=False),
+            "location": scrub_write_text(f["location"], "finding.location", multiline=False),
+            "message": scrub_write_text(f["message"], "finding.message", multiline=True),
+        }
+        for f in raw_findings
+    ]
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         if ticket["status"] != "in_review":
@@ -2363,16 +3135,10 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
                 f"Invalid --base-revision {base_revision} for {ticket['id']}: must be an integer in [0, {rev}) "
                 f"(strictly less than the reviewed code_revision r{rev})."
             )
-        diff_range = getattr(args, "diff_range", None)
-        if diff_range is not None:
-            err = validate_diff_range(diff_range)
-            if err:
-                raise BoardError(f"Invalid --diff-range: {err}.")
 
         now = utc_now()
         rev_id = next_id(board, "review", "REV")
-        findings = parse_findings(args.finding or [])
-        if args.verdict == "request_changes" and not findings and not args.summary.strip():
+        if args.verdict == "request_changes" and not findings and not clean_summary:
             raise BoardError("`request_changes` requires findings or an actionable summary.")
 
         review = {
@@ -2382,9 +3148,9 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
             "actor": args.actor,
             "recorded_by": args.recorded_by or args.actor,
             "verdict": args.verdict,
-            "summary": args.summary.strip(),
+            "summary": clean_summary,
             "findings": findings,
-            "files_reviewed": args.files_reviewed or [],
+            "files_reviewed": clean_files,
             "timestamp": now,
         }
         # Ratchet (incremental) review metadata: only stored when supplied (backward compatible).
@@ -2414,7 +3180,7 @@ def cmd_review_submit(args: argparse.Namespace, root: Path) -> None:
             "code_revision": rev,
             "verdict": args.verdict,
             "status": ticket["status"],
-            "note": args.summary.strip(),
+            "note": clean_summary,
         })
         dirty[0] = True
 
@@ -2466,6 +3232,18 @@ def parse_qa_checks(raw_checks: list[str]) -> list[dict[str, str]]:
 
 def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
     validate_actor(args.actor, {"qa"}, "submit a QA verdict (Coordinator may pass --actor qa --recorded-by coordinator)")
+    # ADR-005 §2.9: scrub summary/checks/commands BEFORE acquiring lock or creating auto_bug.
+    clean_summary = scrub_write_text(args.summary, "summary", multiline=True).strip()
+    raw_checks = parse_qa_checks(args.check or [])
+    checks = [
+        {
+            "status": scrub_write_text(c["status"], "check.status", multiline=False),
+            "criterion": scrub_write_text(c["criterion"], "check.criterion", multiline=True),
+            "evidence": scrub_write_text(c["evidence"], "check.evidence", multiline=True),
+        }
+        for c in raw_checks
+    ]
+    clean_commands = [scrub_write_text(c, "command", multiline=False) for c in (args.qa_commands or [])]
     with locked_board(root) as (board, dirty):
         ticket = find_by_id(board["tickets"], args.ticket_id, "Ticket")
         if ticket["status"] != "in_qa":
@@ -2481,7 +3259,6 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
 
         now = utc_now()
         qa_id = next_id(board, "qa", "QA")
-        checks = parse_qa_checks(args.check or [])
         qa_run = {
             "id": qa_id,
             "ticket_id": ticket["id"],
@@ -2489,9 +3266,9 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
             "actor": args.actor,
             "recorded_by": args.recorded_by or args.actor,
             "verdict": args.verdict,
-            "summary": args.summary.strip(),
+            "summary": clean_summary,
             "checks": checks,
-            "commands": args.qa_commands or [],
+            "commands": clean_commands,
             "timestamp": now,
         }
         board["qa_runs"].append(qa_run)
@@ -2517,7 +3294,7 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
                     "kind": "bug",
                     "priority": ticket["priority"],
                     "title": f"QA failure on {ticket['id']} (r{rev}): {ticket['title']}",
-                    "details": args.summary.strip(),
+                    "details": clean_summary,
                     "related_ticket_id": ticket["id"],
                     "linked_ticket_id": None,
                     "status": "open",
@@ -2539,7 +3316,7 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
             "code_revision": rev,
             "verdict": args.verdict,
             "status": ticket["status"],
-            "note": args.summary.strip(),
+            "note": clean_summary,
         })
         dirty[0] = True
 
@@ -2558,6 +3335,12 @@ def cmd_qa_submit(args: argparse.Namespace, root: Path) -> None:
 
 
 def cmd_message_log(args: argparse.Namespace, root: Path) -> None:
+    clean_summary = scrub_write_text(args.summary, "summary", multiline=True).strip()
+    clean_ref = (
+        scrub_write_text(args.ref, "ref", multiline=False, reject_controls=True)
+        if args.ref is not None
+        else None
+    )
     with locked_board(root) as (board, dirty):
         if args.ticket:
             find_by_id(board["tickets"], args.ticket, "Ticket")
@@ -2570,8 +3353,8 @@ def cmd_message_log(args: argparse.Namespace, root: Path) -> None:
             "to_role": args.to_role,
             "intent": args.intent,
             "ticket_id": args.ticket.upper() if args.ticket else None,
-            "ref": args.ref,
-            "summary": args.summary.strip(),
+            "ref": clean_ref,
+            "summary": clean_summary,
         }
         board["messages"].append(msg)
         dirty[0] = True
@@ -2881,6 +3664,77 @@ def cmd_audit(args: argparse.Namespace, root: Path) -> None:
             if err:
                 errors.append(f"{rv['id']}: {err}")
 
+    # ADR-005 §2.6: strictly offline validation of optional ticket.revision_refs.
+    for t in valid_tickets:
+        tid = t["id"]
+        raw_refs = t.get("revision_refs")
+        if raw_refs is None:
+            continue
+        if not isinstance(raw_refs, dict):
+            errors.append(f"{tid}: revision_refs must be an object, got {_describe_actual_type(raw_refs)}")
+            continue
+        t_rev = t.get("code_revision")
+        valid_t_rev = isinstance(t_rev, int) and not isinstance(t_rev, bool)
+        for rev_key, entry in raw_refs.items():
+            valid_key = isinstance(rev_key, str) and REVISION_KEY_RE.fullmatch(rev_key) is not None
+            if not valid_key:
+                errors.append(f"{tid}: revision_refs key {rev_key!r} must be a canonical non-negative integer string")
+            if not isinstance(entry, dict):
+                errors.append(f"{tid}: revision_refs[{rev_key!r}] must be an object")
+                continue
+            missing = [k for k in ("ref", "commit", "tree", "at", "worktree") if k not in entry]
+            if missing:
+                errors.append(f"{tid}: revision_refs[{rev_key!r}] missing required field(s): {', '.join(missing)}")
+            if "ref" in entry:
+                e_ref = entry.get("ref")
+                expected_ref = f"refs/agent-team/{tid}/r{rev_key}" if valid_key else None
+                if (
+                    not isinstance(e_ref, str)
+                    or CHECKPOINT_REF_RE.fullmatch(e_ref) is None
+                    or (expected_ref is not None and e_ref != expected_ref)
+                ):
+                    errors.append(f"{tid}: revision_refs[{rev_key!r}].ref invalid or mismatched")
+            e_commit = entry.get("commit")
+            e_tree = entry.get("tree")
+            valid_commit = isinstance(e_commit, str) and HEX_SHA_RE.fullmatch(e_commit) is not None
+            valid_tree = isinstance(e_tree, str) and HEX_SHA_RE.fullmatch(e_tree) is not None
+            if "commit" in entry and not valid_commit:
+                errors.append(f"{tid}: revision_refs[{rev_key!r}].commit must be a 40- or 64-char lowercase hex SHA")
+            if "tree" in entry and not valid_tree:
+                errors.append(f"{tid}: revision_refs[{rev_key!r}].tree must be a 40- or 64-char lowercase hex SHA")
+            if valid_commit and valid_tree and len(e_commit) != len(e_tree):
+                errors.append(f"{tid}: revision_refs[{rev_key!r}] commit/tree SHA length mismatch")
+            if "at" in entry:
+                e_at = entry.get("at")
+                if not isinstance(e_at, str) or not e_at.strip():
+                    errors.append(f"{tid}: revision_refs[{rev_key!r}].at must be a non-empty string")
+                elif _parse_ts(e_at) is None:
+                    warnings.append(f"{tid}: revision_refs[{rev_key!r}].at is not a valid ISO-8601 timestamp")
+            if "worktree" in entry:
+                e_wt = entry.get("worktree")
+                if not isinstance(e_wt, str) or not e_wt.strip():
+                    errors.append(f"{tid}: revision_refs[{rev_key!r}].worktree must be a non-empty string")
+            if valid_key and valid_t_rev and int(rev_key) > t_rev:
+                warnings.append(f"{tid}: revision_refs[{rev_key!r}] exceeds current code_revision r{t_rev}")
+
+    # ADR-005 §2.9: non-echoing secret & control/ANSI warnings across all persisted strings.
+    def _scan_strings(obj: Any, path: str) -> None:
+        if isinstance(obj, str):
+            for rule in detect_secrets(obj):
+                warnings.append(f"{path}: potential unredacted secret ({rule})")
+            if ANSI_ESCAPE_RE.search(obj) or MULTILINE_DISALLOWED_CTRL_RE.search(obj):
+                warnings.append(f"{path}: contains disallowed control/ANSI characters")
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                _scan_strings(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj):
+                _scan_strings(v, f"{path}[{idx}]")
+
+    for coll_name in ("tickets", "requests", "adrs", "reviews", "qa_runs", "messages"):
+        for item in valid_collections[coll_name]:
+            _scan_strings(item, item["id"])
+
     open_reqs = [r["id"] for r in valid_requests if r.get("status") == "open"]
     if open_reqs:
         warnings.append(f"{len(open_reqs)} untriaged request(s) in PM inbox: {', '.join(open_reqs)}")
@@ -3179,6 +4033,32 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Maximum UTF-8 byte length for Markdown output (default: {BRIEF_DEFAULT_MAX_BYTES}, min: {BRIEF_MIN_MAX_BYTES}).",
     )
 
+    # checkpoint (TKT-015)
+    p_cp = sub.add_parser("checkpoint", help="Create or update a hidden git checkpoint ref for a ticket revision.")
+    p_cp.add_argument("ticket_id")
+    p_cp.add_argument("--actor", choices=ROLES, default="developer", help="Allowed: developer or coordinator.")
+    p_cp.add_argument("--json", action="store_true")
+
+    # diff (TKT-015)
+    p_diff = sub.add_parser("diff", help="Show read-only incremental diff between stored checkpoint refs.")
+    p_diff.add_argument("ticket_id")
+    p_diff.add_argument("--from", dest="from_rev", default=None, help="Starting revision label (e.g., r1 or 1).")
+    p_diff.add_argument("--to", dest="to_rev", default=None, help="Ending revision label (e.g., r2 or 2).")
+    p_diff.add_argument("--stat", action="store_true", help="Show diffstat summary instead of patch.")
+    p_diff.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DIFF_DEFAULT_MAX_BYTES,
+        help=f"Maximum UTF-8 byte length (default: {DIFF_DEFAULT_MAX_BYTES}, min: {DIFF_MIN_MAX_BYTES}).",
+    )
+
+    # rewind (TKT-015)
+    p_rw = sub.add_parser("rewind", help="Preview restoring working tree to a checkpoint (--dry-run only in v1).")
+    p_rw.add_argument("ticket_id")
+    p_rw.add_argument("--to", dest="to_rev", required=True, help="Target revision label (e.g., r1 or 1).")
+    p_rw.add_argument("--dry-run", action="store_true", help="Required in v1: read-only preview with zero mutations.")
+    p_rw.add_argument("--json", action="store_true")
+
     # ticket
     p_tkt = sub.add_parser("ticket", help="Create, inspect, update, and transition tickets.")
     tkt_sub = p_tkt.add_subparsers(dest="ticket_cmd", required=True)
@@ -3395,6 +4275,12 @@ def main(argv: list[str] | None = None) -> int:
             cmd_route(args, root)
         elif cmd == "brief":
             cmd_brief(args, root)
+        elif cmd == "checkpoint":
+            cmd_checkpoint(args, root)
+        elif cmd == "diff":
+            cmd_diff(args, root)
+        elif cmd == "rewind":
+            cmd_rewind(args, root)
         elif cmd == "ticket":
             {
                 "create": cmd_ticket_create,
