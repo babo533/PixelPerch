@@ -147,6 +147,11 @@ Avoid heavy multi-agent ceremony on small fixes. Pick the lightest tier that pro
 - **`compact_run.py`:** Run noisy build/test commands through `python3 <skill_dir>/scripts/compact_run.py [--max-lines N] [--json] -- <cmd> [args...]` to emit exit code, duration, temp log path, pass/fail counts, and bounded failure excerpts only.
 - **`metrics`:** Run `team_board.py metrics [--json]` for read-only lead time, stage dwell, review first-pass approval rate, QA bounce rate, escalations, and WIP counts.
 
+### `/side` Scratchpad Separation
+
+- Keep ad-hoc questions, quick spikes, and throwaway experiments (`/side`) strictly outside ticket `history` and `.agent-team/board.json` so the shared board stays signal-dense and audit-clean.
+- Only promote a scratchpad finding into tracked state when it becomes actionable work—by filing a request via `team_board.py request create` or creating a scoped ticket via `team_board.py ticket create`.
+
 ## Reference Files
 
 - Full state machine, RBAC matrix, and CLI reference: [references/workflow-protocol.md](./references/workflow-protocol.md)

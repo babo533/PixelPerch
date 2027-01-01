@@ -399,4 +399,72 @@ enum SafeJSONObject {
         }
         return false
     }
+
+    static func optionalBoolValue(in dict: [String: Any], keys: [String]) -> Bool? {
+        for key in keys {
+            if let value = dict[key] as? Bool { return value }
+        }
+        return nil
+    }
+
+    static func strictIntValue(in dict: [String: Any], keys: [String]) -> Int? {
+        for key in keys {
+            guard let raw = dict[key], !(raw is Bool) else { continue }
+            if let value = raw as? Int { return value }
+            if let num = raw as? NSNumber {
+                let d = num.doubleValue
+                if d.isFinite, d >= Double(Int.min), d <= Double(Int.max), d.rounded() == d {
+                    return Int(d)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func strictDoubleValue(in dict: [String: Any], keys: [String]) -> Double? {
+        for key in keys {
+            guard let raw = dict[key], !(raw is Bool) else { continue }
+            if let value = raw as? Double { return value }
+            if let value = raw as? Int { return Double(value) }
+            if let num = raw as? NSNumber { return num.doubleValue }
+        }
+        return nil
+    }
+
+    /// Extracts ONLY allowlisted numeric/boolean usage and rate-limit metadata from a hook payload.
+    /// Never reads headers, auth tokens, API keys, prompts, or transcript text.
+    static func extractUsageMetrics(from dict: [String: Any]) -> SessionUsageMetrics? {
+        let nestedUsage = dict["usage"] as? [String: Any]
+
+        let inputKeys = ["input_tokens", "inputTokens"]
+        let outputKeys = ["output_tokens", "outputTokens"]
+        let cacheReadKeys = ["cache_read_input_tokens", "cache_read_tokens", "cacheReadTokens", "cacheReadInputTokens"]
+        let rateLimitHitKeys = ["rate_limit_hit", "rateLimitHit"]
+        let rateLimitWaitKeys = ["rate_limit_wait_seconds", "rateLimitWaitSeconds"]
+        let quotaRemainingKeys = ["quota_percent_remaining", "quotaPercentRemaining"]
+
+        let inputTokens = nestedUsage.flatMap { strictIntValue(in: $0, keys: inputKeys) }
+            ?? strictIntValue(in: dict, keys: inputKeys)
+        let outputTokens = nestedUsage.flatMap { strictIntValue(in: $0, keys: outputKeys) }
+            ?? strictIntValue(in: dict, keys: outputKeys)
+        let cacheReadTokens = nestedUsage.flatMap { strictIntValue(in: $0, keys: cacheReadKeys) }
+            ?? strictIntValue(in: dict, keys: cacheReadKeys)
+        let rateLimitHit = optionalBoolValue(in: dict, keys: rateLimitHitKeys)
+            ?? nestedUsage.flatMap { optionalBoolValue(in: $0, keys: rateLimitHitKeys) }
+        let rateLimitWaitSeconds = strictDoubleValue(in: dict, keys: rateLimitWaitKeys)
+            ?? nestedUsage.flatMap { strictDoubleValue(in: $0, keys: rateLimitWaitKeys) }
+        let quotaPercentRemaining = strictDoubleValue(in: dict, keys: quotaRemainingKeys)
+            ?? nestedUsage.flatMap { strictDoubleValue(in: $0, keys: quotaRemainingKeys) }
+
+        let metrics = SessionUsageMetrics(
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            cacheReadTokens: cacheReadTokens,
+            rateLimitHit: rateLimitHit,
+            rateLimitWaitSeconds: rateLimitWaitSeconds,
+            quotaPercentRemaining: quotaPercentRemaining
+        )
+        return metrics.hasAnySignal ? metrics : nil
+    }
 }
+

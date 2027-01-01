@@ -82,6 +82,7 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     public static let expandedBodyHeight: Double = 278
     public static let expandedOverflowExtraHeight: Double = 46
     public static let expandedAgentTeamExtraHeight: Double = 26
+    public static let expandedWorktreeConfirmExtraHeight: Double = 64
 
     public let screenFrame: NotchRect
     public let visibleFrame: NotchRect
@@ -189,9 +190,14 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Sleek dark obsidian tray extending down from the notch with the grassy island & crew.
-    public func expandedFrame(hasOverflow: Bool, hasAgentTeamRow: Bool = false) -> NotchRect {
+    public func expandedFrame(
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
+    ) -> NotchRect {
         let extraHeight = (hasOverflow ? Self.expandedOverflowExtraHeight : 0.0)
             + (hasAgentTeamRow ? Self.expandedAgentTeamExtraHeight : 0.0)
+            + (hasWorktreeConfirmStrip ? Self.expandedWorktreeConfirmExtraHeight : 0.0)
         let height = notchHeight + Self.expandedBodyHeight + extraHeight
         return topAnchoredFrame(width: Self.expandedWidth, height: height)
     }
@@ -201,7 +207,8 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
         for visualState: NotchVisualState,
         sessionCount: Int,
         hasOverflow: Bool,
-        hasAgentTeamRow: Bool = false
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
     ) -> NotchRect {
         switch visualState {
         case .collapsed:
@@ -209,7 +216,11 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
         case .peeking:
             return peekingFrame()
         case .expanded:
-            return expandedFrame(hasOverflow: hasOverflow, hasAgentTeamRow: hasAgentTeamRow)
+            return expandedFrame(
+                hasOverflow: hasOverflow,
+                hasAgentTeamRow: hasAgentTeamRow,
+                hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
+            )
         }
     }
 
@@ -233,9 +244,14 @@ public struct NotchDisplayMetrics: Codable, Equatable, Hashable, Sendable {
     public func expandedHoverRetentionZone(
         hasOverflow: Bool,
         hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false,
         padding: Double = 14
     ) -> NotchRect {
-        let base = expandedFrame(hasOverflow: hasOverflow, hasAgentTeamRow: hasAgentTeamRow)
+        let base = expandedFrame(
+            hasOverflow: hasOverflow,
+            hasAgentTeamRow: hasAgentTeamRow,
+            hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
+        )
         let pad = max(0, padding)
         return topAnchoredFrame(
             width: base.width + pad * 2.0,

@@ -198,6 +198,7 @@ final class NotchPerchController {
     private var lastSessionCount: Int = 0
     private var lastHasOverflow: Bool = false
     private var lastHasAgentTeamRow: Bool = false
+    private var lastHasWorktreeConfirmStrip: Bool = false
     private var cachedMetrics: NotchDisplayMetrics = NotchPerchController.currentDisplayMetrics()
     private var isPointerInProximity: Bool = false
     private var suppressHoverUntilExit: Bool = false
@@ -288,13 +289,15 @@ final class NotchPerchController {
         visualState: NotchVisualState,
         sessionCount: Int,
         hasOverflow: Bool,
-        hasAgentTeamRow: Bool = false
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
     ) {
         isVisible = visible
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
         lastHasAgentTeamRow = hasAgentTeamRow
+        lastHasWorktreeConfirmStrip = hasWorktreeConfirmStrip
 
         if visible {
             let metrics = Self.currentDisplayMetrics()
@@ -305,7 +308,8 @@ final class NotchPerchController {
                     for: visualState,
                     sessionCount: sessionCount,
                     hasOverflow: hasOverflow,
-                    hasAgentTeamRow: hasAgentTeamRow
+                    hasAgentTeamRow: hasAgentTeamRow,
+                    hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
                 )
             )
             if panel == nil {
@@ -337,12 +341,14 @@ final class NotchPerchController {
         visualState: NotchVisualState,
         sessionCount: Int,
         hasOverflow: Bool,
-        hasAgentTeamRow: Bool = false
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
     ) {
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
         lastHasAgentTeamRow = hasAgentTeamRow
+        lastHasWorktreeConfirmStrip = hasWorktreeConfirmStrip
         guard isVisible, panel != nil else { return }
 
         let metrics = Self.currentDisplayMetrics()
@@ -353,7 +359,8 @@ final class NotchPerchController {
                 for: visualState,
                 sessionCount: sessionCount,
                 hasOverflow: hasOverflow,
-                hasAgentTeamRow: hasAgentTeamRow
+                hasAgentTeamRow: hasAgentTeamRow,
+                hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
             )
         )
         applyFrame(targetFrame)
@@ -375,7 +382,8 @@ final class NotchPerchController {
                 for: lastVisualState,
                 sessionCount: lastSessionCount,
                 hasOverflow: lastHasOverflow,
-                hasAgentTeamRow: lastHasAgentTeamRow
+                hasAgentTeamRow: lastHasAgentTeamRow,
+                hasWorktreeConfirmStrip: lastHasWorktreeConfirmStrip
             )
         )
         applyFrame(targetFrame)
@@ -428,7 +436,8 @@ final class NotchPerchController {
             return cachedMetrics
                 .expandedHoverRetentionZone(
                     hasOverflow: lastHasOverflow,
-                    hasAgentTeamRow: lastHasAgentTeamRow
+                    hasAgentTeamRow: lastHasAgentTeamRow,
+                    hasWorktreeConfirmStrip: lastHasWorktreeConfirmStrip
                 )
                 .contains(x: px, y: py)
         }
@@ -814,6 +823,7 @@ final class ShelfViewModel: ObservableObject {
     private static let hideInFullScreenDefaultsKey = "PixelPerch.hideInFullScreen"
     private static let firstRunWelcomeDefaultsKey = "PixelPerch.hasShownFirstRunWelcome"
     private static let autoSettleDefaultsKey = "PixelPerch.autoSettleAfterSeconds"
+    private static let usageReadoutDefaultsKey = "PixelPerch.usageReadoutEnabled"
 
     @Published var snapshot: ShelfSnapshot = ShelfSnapshot(
         generatedAt: Date(),
@@ -829,6 +839,26 @@ final class ShelfViewModel: ObservableObject {
     @Published var connectionReports: [AgentConnectionReport] = []
     @Published var changedFilesByDirectory: [String: String] = [:]
     @Published var todayInsights: WorkflowInsightsReport = WorkflowInsightsAnalyzer.analyze(events: [])
+    @Published var worktreeInspectionByRoot: [String: WorktreeInspection] = [:]
+    @Published var pendingPromoteSessionId: String? {
+        didSet {
+            syncNotchVisualState()
+        }
+    }
+    @Published var isWorktreeBusy: Bool = false
+    @Published var isPromotingWorktree: Bool = false
+    @Published var usageReadoutEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(usageReadoutEnabled, forKey: Self.usageReadoutDefaultsKey)
+            if usageReadoutEnabled {
+                refreshUsageQuotaOffMainActor()
+            } else {
+                usageQuotaReport = UsageQuotaAnalyzer.disabledReport()
+            }
+        }
+    }
+    @Published var selectedUsageWindow: UsageWindow = .hours24
+    @Published var usageQuotaReport: UsageQuotaReport = UsageQuotaAnalyzer.disabledReport()
     @Published var lastStatusBanner: String?
     @Published var showGrassPlatform: Bool = true
     @Published var previewDemoCrew: Bool = false {
@@ -841,6 +871,9 @@ final class ShelfViewModel: ObservableObject {
     }
     @Published var showingNotchSetup: Bool = false {
         didSet {
+            if showingNotchSetup && pendingPromoteSessionId != nil {
+                pendingPromoteSessionId = nil
+            }
             syncNotchVisualState()
         }
     }
@@ -905,6 +938,7 @@ final class ShelfViewModel: ObservableObject {
     private var pollCounter: Int = 0
     private var notifiedEscalationKeys: Set<String> = []
     private let boardAggregator = BoardStatusAggregator()
+    private let worktreeManager: any GitWorktreeManaging = SystemWorktreeManager()
     private var agentTeamAlerts = AgentTeamAlertTracker()
     private var boardRefreshInFlight = false
     nonisolated(unsafe) private var launchObserver: NSObjectProtocol?
@@ -924,6 +958,10 @@ final class ShelfViewModel: ObservableObject {
 
     var showsAgentTeamRow: Bool {
         !agentTeamBadges.isEmpty && !showingNotchSetup
+    }
+
+    var showsWorktreeConfirmStrip: Bool {
+        pendingPromoteSessionId != nil && !showingNotchSetup
     }
 
     var displayedSnapshot: ShelfSnapshot {
@@ -969,6 +1007,8 @@ final class ShelfViewModel: ObservableObject {
         self.hasShownFirstRunWelcome = UserDefaults.standard.bool(forKey: Self.firstRunWelcomeDefaultsKey)
         let savedNotify = UserDefaults.standard.object(forKey: Self.notificationsDefaultsKey) as? Bool
         self.notifyOnEscalations = savedNotify ?? false
+        let savedUsageReadout = UserDefaults.standard.object(forKey: Self.usageReadoutDefaultsKey) as? Bool
+        self.usageReadoutEnabled = savedUsageReadout ?? false
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         var ignoredBundleIDs: Set<String> = [JumpBackTracker.pixelPerchBundleIdentifier]
@@ -990,6 +1030,7 @@ final class ShelfViewModel: ObservableObject {
                 self.isNotchHovered = hovering
                 if !hovering && !self.isNotchPinnedOpen {
                     self.showingNotchSetup = false
+                    self.pendingPromoteSessionId = nil
                 }
                 self.syncNotchVisualState()
             }
@@ -1084,6 +1125,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        pendingPromoteSessionId = nil
         syncNotchVisualState()
     }
 
@@ -1102,7 +1144,8 @@ final class ShelfViewModel: ObservableObject {
                 visualState: state,
                 sessionCount: activeCount,
                 hasOverflow: activeCount > 4,
-                hasAgentTeamRow: showsAgentTeamRow
+                hasAgentTeamRow: showsAgentTeamRow,
+                hasWorktreeConfirmStrip: showsWorktreeConfirmStrip
             )
         case .cornerIsland:
             isNotchHovered = false
@@ -1123,6 +1166,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchPinnedOpen.toggle()
         if !isNotchPinnedOpen {
             showingNotchSetup = false
+            pendingPromoteSessionId = nil
         }
         syncNotchVisualState()
     }
@@ -1136,6 +1180,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        pendingPromoteSessionId = nil
         syncNotchVisualState()
     }
 
@@ -1155,7 +1200,8 @@ final class ShelfViewModel: ObservableObject {
                 visualState: nextState,
                 sessionCount: activeCount,
                 hasOverflow: activeCount > 4,
-                hasAgentTeamRow: showsAgentTeamRow
+                hasAgentTeamRow: showsAgentTeamRow,
+                hasWorktreeConfirmStrip: showsWorktreeConfirmStrip
             )
         }
     }
@@ -1444,6 +1490,113 @@ final class ShelfViewModel: ObservableObject {
         lastStatusBanner = "Copied worktree command to clipboard."
     }
 
+    func inspectWorktreeForCollision(session: SessionSnapshot) {
+        if previewDemoCrew {
+            lastStatusBanner = "Demo mode — worktree actions are disabled."
+            return
+        }
+        guard !isWorktreeBusy else { return }
+        guard let checkoutRoot = session.collisionWarning?.checkoutRoot
+            ?? session.gitCheckoutRoot
+            ?? session.workingDirectory,
+            !checkoutRoot.isEmpty else {
+            lastStatusBanner = "No Git checkout path available for worktree inspection."
+            return
+        }
+        isWorktreeBusy = true
+        isPromotingWorktree = false
+        worktreeInspectionByRoot.removeValue(forKey: checkoutRoot)
+        pendingPromoteSessionId = session.id
+        let manager = worktreeManager
+        let sessionId = session.id
+        Task.detached(priority: .userInitiated) { [weak self, manager] in
+            let inspection = manager.inspect(
+                path: checkoutRoot,
+                explicitBranch: nil,
+                explicitDestinationPath: nil
+            )
+            await self?.applyWorktreeInspection(inspection, for: checkoutRoot, sessionId: sessionId)
+        }
+    }
+
+    private func applyWorktreeInspection(
+        _ inspection: WorktreeInspection,
+        for checkoutRoot: String,
+        sessionId: String
+    ) {
+        isWorktreeBusy = false
+        // Guard against cancel/dismiss race while inspection was in flight.
+        guard pendingPromoteSessionId == sessionId else { return }
+        worktreeInspectionByRoot[checkoutRoot] = inspection
+    }
+
+    func cancelPendingPromote() {
+        pendingPromoteSessionId = nil
+    }
+
+    func confirmPromoteWorktree(for checkoutRoot: String) {
+        if previewDemoCrew {
+            lastStatusBanner = "Demo mode — worktree actions are disabled."
+            return
+        }
+        guard !isWorktreeBusy else { return }
+        guard let inspection = worktreeInspectionByRoot[checkoutRoot], inspection.canPromote else {
+            lastStatusBanner = worktreeInspectionByRoot[checkoutRoot]?.refusalDetail
+                ?? "Inspect the checkout first before promoting a worktree."
+            return
+        }
+        isWorktreeBusy = true
+        isPromotingWorktree = true
+        let manager = worktreeManager
+        let proposedBranch = inspection.proposedBranch
+        let proposedPath = inspection.proposedPath
+        Task.detached(priority: .userInitiated) { [weak self, manager] in
+            let result = manager.promote(
+                path: checkoutRoot,
+                explicitBranch: proposedBranch,
+                explicitDestinationPath: proposedPath
+            )
+            await self?.applyWorktreePromotion(result, for: checkoutRoot)
+        }
+    }
+
+    private func applyWorktreePromotion(_ result: WorktreeOperationResult, for checkoutRoot: String) {
+        isWorktreeBusy = false
+        isPromotingWorktree = false
+        if let updatedInspection = result.inspection {
+            worktreeInspectionByRoot[checkoutRoot] = updatedInspection
+        }
+        if result.succeeded, let createdPath = result.createdPath, let createdBranch = result.createdBranch {
+            pendingPromoteSessionId = nil
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(createdPath, forType: .string)
+            lastStatusBanner = "Created worktree at \(createdPath) (\(createdBranch)) — path copied."
+        } else {
+            lastStatusBanner = result.message
+        }
+    }
+
+    private func refreshUsageQuotaOffMainActor() {
+        let localJournal = journal
+        Task.detached(priority: .utility) { [weak self, localJournal] in
+            let events = localJournal.loadEvents()
+            let report = UsageQuotaAnalyzer.analyze(
+                events: events,
+                now: Date(),
+                config: UsageQuotaConfig(enabled: true)
+            )
+            await self?.applyUsageQuotaReport(report)
+        }
+    }
+
+    private func applyUsageQuotaReport(_ report: UsageQuotaReport) {
+        guard usageReadoutEnabled else {
+            usageQuotaReport = UsageQuotaAnalyzer.disabledReport()
+            return
+        }
+        usageQuotaReport = report
+    }
+
     func refreshNow() async {
         _ = await journal.replay(into: store)
         let scanner = self.discovery
@@ -1499,8 +1652,18 @@ final class ShelfViewModel: ObservableObject {
         if pollCounter == 1 || pollCounter % 3 == 0 {
             let uniqueDirs = Array(Set(next.sessions.compactMap(\.workingDirectory).filter { !$0.isEmpty }))
             let events = journal.loadEvents()
-            let since24h = Date().addingTimeInterval(-86400)
+            let now = Date()
+            let since24h = now.addingTimeInterval(-86400)
             todayInsights = WorkflowInsightsAnalyzer.analyze(events: events, since: since24h, windowDays: 1)
+            if usageReadoutEnabled {
+                usageQuotaReport = UsageQuotaAnalyzer.analyze(
+                    events: events,
+                    now: now,
+                    config: UsageQuotaConfig(enabled: true)
+                )
+            } else if usageQuotaReport.isEnabled {
+                usageQuotaReport = UsageQuotaAnalyzer.disabledReport(now: now)
+            }
             refreshChangedFiles(for: uniqueDirs)
             refreshAgentTeamBoards(sessions: next.listOrder)
         }
@@ -2696,16 +2859,21 @@ struct NotchPerchView: View {
                 }
                 .help("Copy privacy-safe handoff brief")
 
-                if let collision = active.collisionWarning {
+                if active.collisionWarning != nil {
                     notchActionPill(title: "Worktree", tint: Color.orange.opacity(0.35)) {
-                        model.copyWorktreeRecommendation(collision.recommendation)
+                        model.inspectWorktreeForCollision(session: active)
                     }
-                    .help("Copy git worktree isolation command")
+                    .help("Inspect Git checkout before creating an isolated sibling worktree")
                 }
 
                 Spacer(minLength: 0)
             }
             .padding(.top, 2)
+
+            if let collision = active.collisionWarning,
+               model.pendingPromoteSessionId == active.id {
+                notchWorktreeConfirmStrip(collision: collision)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -2717,6 +2885,57 @@ struct NotchPerchView: View {
             model.focus(session: active)
         }
         .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder
+    private func notchWorktreeConfirmStrip(collision: CollisionWarning) -> some View {
+        let inspection = model.worktreeInspectionByRoot[collision.checkoutRoot]
+        VStack(alignment: .leading, spacing: 4) {
+            if model.isWorktreeBusy && inspection == nil {
+                Text("Inspecting Git checkout…")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Color.white.opacity(0.75))
+            } else if let inspection {
+                if inspection.canPromote {
+                    Text("Create \(inspection.proposedBranch)?")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 5) {
+                        notchActionPill(title: model.isPromotingWorktree ? "Creating…" : "Confirm", tint: Color.green.opacity(0.45)) {
+                            model.confirmPromoteWorktree(for: collision.checkoutRoot)
+                        }
+                        .disabled(model.isWorktreeBusy)
+                        notchActionPill(title: "Copy", tint: Color.white.opacity(0.14)) {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        notchActionPill(title: "Cancel", tint: Color.white.opacity(0.12)) {
+                            model.cancelPendingPromote()
+                        }
+                    }
+                } else {
+                    Text(inspection.refusalDetail ?? "Cannot promote worktree.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(2)
+                    HStack(spacing: 5) {
+                        notchActionPill(title: "Copy", tint: Color.white.opacity(0.14)) {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        notchActionPill(title: "Cancel", tint: Color.white.opacity(0.12)) {
+                            model.cancelPendingPromote()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.black.opacity(0.28))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .padding(.top, 2)
     }
 
     private func notchActionPill(
@@ -3432,26 +3651,105 @@ struct SessionPopoverView: View {
             }
 
             if let collision = session.collisionWarning {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text(collision.recommendation)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button("Copy worktree cmd") {
-                        model.copyWorktreeRecommendation(collision.recommendation)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(collision.recommendation)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Inspect / Promote…") {
+                            model.inspectWorktreeForCollision(session: session)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .disabled(model.isWorktreeBusy)
+                        Button("Copy cmd") {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+
+                    if model.pendingPromoteSessionId == session.id {
+                        popoverWorktreeConfirmPanel(collision: collision)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
             }
         }
+    }
+
+    @ViewBuilder
+    private func popoverWorktreeConfirmPanel(collision: CollisionWarning) -> some View {
+        let inspection = model.worktreeInspectionByRoot[collision.checkoutRoot]
+        VStack(alignment: .leading, spacing: 5) {
+            if model.isWorktreeBusy && inspection == nil {
+                Text("Inspecting Git checkout…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if let inspection {
+                HStack(spacing: 6) {
+                    Text(inspection.isDirty ? "DIRTY" : "CLEAN")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(inspection.isDirty ? Color.orange : Color.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((inspection.isDirty ? Color.orange : Color.green).opacity(0.16))
+                        .clipShape(Capsule())
+                    if let branch = inspection.currentBranch {
+                        Text("from @\(branch)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if inspection.canPromote {
+                    Text("Branch: \(inspection.proposedBranch)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("Path: \(inspection.proposedPath)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text(inspection.refusalDetail ?? "Cannot promote this checkout.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button("Cancel") {
+                        model.cancelPendingPromote()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button(model.isPromotingWorktree ? "Promoting…" : "Confirm Promote") {
+                        model.confirmPromoteWorktree(for: collision.checkoutRoot)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(!inspection.canPromote || model.isWorktreeBusy)
+                }
+            }
+        }
+        .padding(7)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder
@@ -3515,6 +3813,9 @@ struct SessionPopoverView: View {
                 .padding(8)
                 .background(Color.secondary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                // 1b. Opt-in Local Usage & Quota Headroom (ADR-008)
+                usageQuotaCard
 
                 // 2. Display Mode
                 VStack(alignment: .leading, spacing: 6) {
@@ -3624,6 +3925,129 @@ struct SessionPopoverView: View {
             }
         }
         .frame(maxHeight: 340)
+    }
+
+    @ViewBuilder
+    private var usageQuotaCard: some View {
+        let activeRollup = model.usageQuotaReport.rollup(for: model.selectedUsageWindow)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Usage & Quota Headroom (Local Only)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if model.usageReadoutEnabled {
+                    quotaWarningBadge(for: activeRollup.warningLevel)
+                }
+            }
+
+            Toggle("Show local usage & quota headroom", isOn: $model.usageReadoutEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .help("Opt-in & zero-network. Summarizes burn vs wait time and any usage/rate-limit fields already stored in your local event journal.")
+
+            if !model.usageReadoutEnabled {
+                Text("Opt-in & zero-network. Reads only metadata already in your local event journal.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker("Usage Window", selection: $model.selectedUsageWindow) {
+                    ForEach(UsageWindow.allCases, id: \.self) { window in
+                        Text(window.rawValue).tag(window)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+
+                HStack(spacing: 8) {
+                    flowStatTile(title: "Burn", value: formatDuration(activeRollup.activeBurnSeconds))
+                        .help("Active agent execution time (capped at 30m per gap)")
+                    flowStatTile(title: "Wait", value: formatDuration(activeRollup.totalWaitSeconds))
+                        .help("Approval wait plus reported rate-limit wait time")
+                    flowStatTile(title: "Rate Limits", value: "\(activeRollup.totalRateLimitHits)")
+                        .help("Rate-limit hits reported by local hooks")
+                    flowStatTile(
+                        title: "Quota",
+                        value: activeRollup.latestQuotaPercentRemaining.map { "\(Int($0.rounded()))%" } ?? "—"
+                    )
+                    .help("Latest remaining quota percentage reported by local hooks (never fabricated)")
+                }
+
+                if activeRollup.hasReportedTokenData {
+                    let inText = activeRollup.totalInputTokens.map { "\($0)" } ?? "—"
+                    let outText = activeRollup.totalOutputTokens.map { "\($0)" } ?? "—"
+                    let cacheText = activeRollup.totalCacheReadTokens.map { "\($0)" } ?? "—"
+                    Text("Reported tokens: in \(inText) · out \(outText) · cache \(cacheText)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text("No token/quota fields reported by local hooks yet.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                if !activeRollup.byProvider.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(activeRollup.byProvider, id: \.provider) { prov in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(quotaWarningColor(for: prov.warningLevel))
+                                    .frame(width: 6, height: 6)
+                                Text(prov.provider.displayName)
+                                    .font(.caption2.weight(.medium))
+                                Spacer()
+                                Text("burn \(formatDuration(prov.activeBurnSeconds)) · wait \(formatDuration(prov.totalWaitSeconds))")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                if prov.rateLimitHits > 0 {
+                                    Text("\(prov.rateLimitHits) RL")
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func quotaWarningBadge(for level: QuotaWarningLevel) -> some View {
+        let label: String = {
+            switch level {
+            case .ok: return "OK"
+            case .warning: return "Warning"
+            case .critical: return "Critical"
+            case .unavailable: return "No data"
+            }
+        }()
+        let tint = quotaWarningColor(for: level)
+        Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.16))
+            .clipShape(Capsule())
+    }
+
+    private func quotaWarningColor(for level: QuotaWarningLevel) -> Color {
+        switch level {
+        case .ok: return .green
+        case .warning: return .orange
+        case .critical: return .red
+        case .unavailable: return .secondary
+        }
     }
 
     @ViewBuilder

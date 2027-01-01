@@ -61,6 +61,18 @@
 - In `next-step`, decision precedence is `terminal` > `escalation` > `pending_pause_gates` (`human_approval_required: true`, `next_role: "user"`) > existing branches. When `human_approval_required` is true, **STOP and ask the human**.
 - Transitioning to `done` is hard-blocked while any pause gate is unapproved (or if `gates` is malformed/non-list); **`--force` does NOT bypass pause gates**.
 
+### Stale Active-Ticket Warnings & `/side` Scratchpad Separation
+
+- **Stale Active-Ticket Warnings (`config.stale_days`):** `audit` warns on any active ticket (excluding `intake`, `backlog`, `done`, and `wont_fix`) whose latest `history`/update timestamp is strictly older than `config.stale_days` days (default `7`; must be an integer `>= 1`). Tickets awaiting human approval (an unapproved pause gate or `human_approval_required: true`) are explicitly exempt.
+- **`/side` Scratchpad Separation:** Ad-hoc questions, exploratory spikes, and scratchpad experiments stay outside ticket `history` and `.agent-team/board.json`. Do not log side-channel explorations onto active tickets; promote an outcome into board state only when it is ready to track via `team_board.py request create` or `team_board.py ticket create`.
+
+### Project Config (`.agent-team.json`) & `config` CLI (ADR-007)
+
+- Optional checked-in `<repo_root>/.agent-team.json` (256 KiB cap) supplies repo-level defaults (`routing`, `approval_gates`, `max_cycles`, `stale_days`, `context_budget_bytes`) plus display-only command hints (`test_command`, `worktree_setup`, `worktree_cleanup`). **Strict non-execution contract:** `team_board.py` NEVER executes any command from `.agent-team.json`.
+- Effective config precedence across all subcommands is strictly `board.json > .agent-team.json > built-in defaults` (per-role for `routing`, per-key with fail-closed `pause` precedence for `approval_gates`).
+- `team_board.py config show [--json]` is strictly read-only and reports effective values, sources (`board | project_file | default`), and `display_only: true, auto_execute: false` command metadata.
+- `team_board.py config set <dotted.key> <json> --actor coordinator|user [--json]` validates copy-on-write under `LOCK_EX` using the same validators as `audit` (rejecting non-`coordinator|user`, project-only command keys, and pause/auto overlap with `board.json` unchanged).
+
 ---
 
 ## 2. Role-Based Access Control (RBAC) Matrix
@@ -95,8 +107,10 @@ $TB metrics --json
 $TB brief TKT-001      # compact read-only handoff capsule (<=1500 UTF-8 bytes by default)
 $TB brief TKT-001 --json --max-bytes 1500
 $TB next-step TKT-001 --json
-$TB route --json       # effective model tier per role (config.routing or defaults)
+$TB route --json       # effective model tier per role (board > .agent-team.json > defaults)
 $TB route --set pm=flash_lite --actor coordinator   # coordinator/user only; tiers: inherit|flash_lite|flash|pro
+$TB config show --json # read-only effective config & sources (board | project_file | default)
+$TB config set max_cycles 4 --actor coordinator     # locked validated board.json mutation (coordinator/user only)
 $TB ticket update --actor architect TKT-001 --add-gate schema_migration   # pause gates need a human
 $TB ticket update --actor user TKT-001 --approve-gate schema_migration    # user only; next_role=user means STOP and ask
 $TB ticket update --actor user TKT-001 --remove-gate schema_migration     # user only; keeps approval audit trail

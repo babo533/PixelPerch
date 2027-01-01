@@ -80,6 +80,62 @@ public enum SessionEventKind: String, Codable, Equatable, Hashable, Sendable {
     case connectionLost = "connection-lost"
 }
 
+/// Strictly numeric/boolean usage and rate-limit metadata reported by local hooks.
+/// Never stores prompts, credentials, model responses, or billing/account identifiers.
+public struct SessionUsageMetrics: Codable, Equatable, Hashable, Sendable {
+    public let inputTokens: Int?
+    public let outputTokens: Int?
+    public let cacheReadTokens: Int?
+    public let rateLimitHit: Bool?
+    public let rateLimitWaitSeconds: Double?
+    public let quotaPercentRemaining: Double?
+
+    public init(
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        rateLimitHit: Bool? = nil,
+        rateLimitWaitSeconds: Double? = nil,
+        quotaPercentRemaining: Double? = nil
+    ) {
+        self.inputTokens = inputTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.outputTokens = outputTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.cacheReadTokens = cacheReadTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.rateLimitHit = rateLimitHit
+        self.rateLimitWaitSeconds = rateLimitWaitSeconds.flatMap {
+            ($0.isFinite && $0 >= 0) ? min($0, 3600.0 * 4) : nil
+        }
+        self.quotaPercentRemaining = quotaPercentRemaining.flatMap {
+            ($0.isFinite && $0 >= 0.0 && $0 <= 100.0) ? $0 : nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inputTokens, outputTokens, cacheReadTokens
+        case rateLimitHit, rateLimitWaitSeconds, quotaPercentRemaining
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            inputTokens: try c.decodeIfPresent(Int.self, forKey: .inputTokens),
+            outputTokens: try c.decodeIfPresent(Int.self, forKey: .outputTokens),
+            cacheReadTokens: try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens),
+            rateLimitHit: try c.decodeIfPresent(Bool.self, forKey: .rateLimitHit),
+            rateLimitWaitSeconds: try c.decodeIfPresent(Double.self, forKey: .rateLimitWaitSeconds),
+            quotaPercentRemaining: try c.decodeIfPresent(Double.self, forKey: .quotaPercentRemaining)
+        )
+    }
+
+    public var hasTokenData: Bool {
+        inputTokens != nil || outputTokens != nil || cacheReadTokens != nil
+    }
+
+    public var hasAnySignal: Bool {
+        hasTokenData || rateLimitHit == true || rateLimitWaitSeconds != nil || quotaPercentRemaining != nil
+    }
+}
+
 /// Versioned, allowlisted event sent by a hook helper or agent adapter into `SessionStore`.
 public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
@@ -107,6 +163,7 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
     public let requestUnmatched: Bool
     public let verifiedOutcome: VerifiedOutcome?
     public let editedFileCount: Int?
+    public let usage: SessionUsageMetrics?
 
     public init(
         schemaVersion: Int = SessionEvent.currentSchemaVersion,
@@ -131,7 +188,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         requestLabel: String? = nil,
         requestUnmatched: Bool = false,
         verifiedOutcome: VerifiedOutcome? = nil,
-        editedFileCount: Int? = nil
+        editedFileCount: Int? = nil,
+        usage: SessionUsageMetrics? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.eventId = eventId
@@ -156,6 +214,43 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         self.requestUnmatched = requestUnmatched
         self.verifiedOutcome = verifiedOutcome
         self.editedFileCount = editedFileCount
+        self.usage = usage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, eventId, provider, sessionId, launchId, kind, timestamp
+        case process, terminal, terminalApp, workingDirectory, projectName
+        case gitBranch, gitCheckoutRoot, turnId, toolId, subagentId
+        case activityHint, requestId, requestLabel, requestUnmatched
+        case verifiedOutcome, editedFileCount, usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId)
+        provider = try c.decode(SessionCandidate.Agent.self, forKey: .provider)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        launchId = try c.decode(String.self, forKey: .launchId)
+        kind = try c.decode(SessionEventKind.self, forKey: .kind)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        process = try c.decodeIfPresent(SessionCandidate.ProcessIdentity.self, forKey: .process)
+        terminal = try c.decodeIfPresent(String.self, forKey: .terminal)
+        terminalApp = try c.decodeIfPresent(SessionCandidate.TerminalApp.self, forKey: .terminalApp)
+        workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
+        gitCheckoutRoot = try c.decodeIfPresent(String.self, forKey: .gitCheckoutRoot)
+        turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
+        toolId = try c.decodeIfPresent(String.self, forKey: .toolId)
+        subagentId = try c.decodeIfPresent(String.self, forKey: .subagentId)
+        activityHint = try c.decodeIfPresent(ActivityHint.self, forKey: .activityHint)
+        requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        requestLabel = try c.decodeIfPresent(String.self, forKey: .requestLabel)
+        requestUnmatched = try c.decodeIfPresent(Bool.self, forKey: .requestUnmatched) ?? false
+        verifiedOutcome = try c.decodeIfPresent(VerifiedOutcome.self, forKey: .verifiedOutcome)
+        editedFileCount = try c.decodeIfPresent(Int.self, forKey: .editedFileCount)
+        usage = try c.decodeIfPresent(SessionUsageMetrics.self, forKey: .usage)
     }
 
     public func withEventId(_ newEventId: String) -> SessionEvent {
@@ -182,7 +277,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
             requestLabel: requestLabel,
             requestUnmatched: requestUnmatched,
             verifiedOutcome: verifiedOutcome,
-            editedFileCount: editedFileCount
+            editedFileCount: editedFileCount,
+            usage: usage
         )
     }
 }
